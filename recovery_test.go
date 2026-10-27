@@ -163,6 +163,11 @@ func TestConfigValidatesRetrySettings(t *testing.T) {
 	if err := cfg.validate(); err == nil {
 		t.Fatal("login_attempts above the maximum should fail")
 	}
+	cfg.LoginAttempts = -1
+	cfg.applyDefaults()
+	if err := cfg.validate(); err == nil {
+		t.Fatal("negative login_attempts should not be silently defaulted")
+	}
 	cfg.LoginAttempts = 3
 	cfg.LoginSettleSeconds = 1
 	if err := cfg.validate(); err == nil {
@@ -297,5 +302,148 @@ func TestAttemptStopsOnWrongPassword(t *testing.T) {
 	}
 	if state := st.load(); state.FailCount != 1 {
 		t.Fatalf("fail count = %d, want 1", state.FailCount)
+	}
+}
+
+func TestPortalAndDiscoveryClientsBypassProxies(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("direct"))
+	}))
+	defer server.Close()
+
+	for name, client := range map[string]*http.Client{
+		"portal":    newPortalClient(2*time.Second, []string{"192.168.1.3"}),
+		"discovery": newDiscoveryClient(2 * time.Second),
+	} {
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok || tr.Proxy != nil {
+			t.Fatalf("%s client still honours proxy environment", name)
+		}
+		resp, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatalf("%s client used a proxy instead of going direct: %v", name, err)
+		}
+		_ = resp.Body.Close()
+		client.CloseIdleConnections()
+	}
+}
+
+func TestSetupForceMergesInsteadOfResetting(t *testing.T) {
+	defer func() {
+		flagConfig = ""
+		verbose = false
+	}()
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := defaultConfig()
+	cfg.Username = "24105157001"
+	cfg.Password = "first-pass"
+	cfg.PortalURL = liveURL
+	cfg.WiFi = &WiFiConfig{Enabled: true, SSIDs: []string{"Office"}, Prefer: true, ResetOnStall: true}
+	cfg.LoginAttempts = 5
+	cfg.LoginSettleSeconds = 12
+	cfg.RetryMinSeconds = 9
+	cfg.RetryMaxSeconds = 99
+	if err := saveConfig(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	args := []string{"setup", "--config", path, "--password", "second-pass", "--force", "--no-login", "--no-service"}
+	if code := runCLI(args); code != 0 {
+		t.Fatalf("setup --force exit = %d", code)
+	}
+	got, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Password != "second-pass" {
+		t.Fatalf("password = %q", got.Password)
+	}
+	if got.PortalURL != cfg.PortalURL {
+		t.Fatalf("portal URL was reset: %q", got.PortalURL)
+	}
+	if got.WiFi == nil || len(got.WiFi.SSIDs) != 1 || got.WiFi.SSIDs[0] != "Office" || !got.WiFi.Prefer || !got.WiFi.ResetOnStall {
+		t.Fatalf("wifi settings were reset: %+v", got.WiFi)
+	}
+	if got.LoginAttempts != 5 || got.LoginSettleSeconds != 12 || got.RetryMinSeconds != 9 || got.RetryMaxSeconds != 99 {
+		t.Fatalf("retry settings were reset: attempts=%d settle=%d retry=%d..%d",
+			got.LoginAttempts, got.LoginSettleSeconds, got.RetryMinSeconds, got.RetryMaxSeconds)
+	}
+}
+
+func TestRemoveWiFiTargetClearsLearnedSSID(t *testing.T) {
+	dir := t.TempDir()
+	state, err := newStateStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.save(State{LastSSID: "CampusNet"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultConfig()
+	cfg.Username = "24105157001"
+	cfg.Password = "test-pass"
+	cfg.WiFi = &WiFiConfig{Enabled: true, SSIDs: []string{"Office", "CampusNet"}}
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := saveConfig(cfgPath, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{cfg: &cfg, cfgPath: cfgPath, dir: dir, state: state}
+
+	if code := a.removeWiFiTarget("campusnet"); code != 0 {
+		t.Fatalf("remove exit = %d", code)
+	}
+	if got := a.state.load().LastSSID; got != "" {
+		t.Fatalf("learned SSID still set to %q", got)
+	}
+	for _, target := range wifiTargets(&cfg, a.state.load()) {
+		if strings.EqualFold(target, "CampusNet") {
+			t.Fatalf("removed SSID is still a target: %v", target)
+		}
+	}
+}
+
+func TestWiFiTargetsAreCaseInsensitive(t *testing.T) {
+	cfg := &Config{WiFi: &WiFiConfig{Enabled: true, SSIDs: []string{"Office", "office"}}}
+	got := wifiTargets(cfg, State{LastSSID: "OFFICE"})
+	if len(got) != 1 || got[0] != "Office" {
+		t.Fatalf("targets = %v, want one Office entry", got)
+	}
+}
+
+func TestWiFiFlagsBeforeSubcommand(t *testing.T) {
+	defer func() {
+		flagConfig = ""
+		verbose = false
+	}()
+	t.Setenv("HOME", t.TempDir())
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	initArgs := []string{"init", "--config", path, "--username", "24105157001", "--password", "test-pass", "--fixed"}
+	if code := runCLI(initArgs); code != 0 {
+		t.Fatalf("init exit = %d", code)
+	}
+	if code := runCLI([]string{"wifi", "--config", path, "add", "Office"}); code != 0 {
+		t.Fatalf("wifi --config before subcommand exit = %d", code)
+	}
+	if code := runCLI([]string{"wifi", "add", "office", "--config", path}); code != 0 {
+		t.Fatalf("wifi add after subcommand exit = %d", code)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WiFi == nil || len(cfg.WiFi.SSIDs) != 1 {
+		t.Fatalf("duplicate target was added: %+v", cfg.WiFi)
+	}
+	if code := runCLI([]string{"wifi", "--config", path, "add", "Office", "--json"}); code != 2 {
+		t.Fatalf("--json on add exit = %d, want 2", code)
+	}
+	if code := runCLI([]string{"wifi", "--config", path, "status", "extra"}); code != 2 {
+		t.Fatalf("stray argument exit = %d, want 2", code)
 	}
 }

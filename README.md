@@ -10,13 +10,17 @@ Campus and guest Wi-Fi networks built on Omada often log a client out when a
 data quota resets, when the controller ages the session, or when the machine
 sleeps. This tool discovers the Omada portal entry URL that the gateway
 redirects to and re-authenticates with **your own** credentials. It
-runs as one small native daemon: a static Go binary, no runtime, no timer
-spawning a new process every few seconds.
+runs as one small native daemon: a static Go binary with no runtime and no
+timer spawning a new process on every check. Linux additionally wakes on
+netlink events; macOS and Windows poll a cheap network fingerprint every two
+seconds through the OS tools they already ship.
 
 If the link drops or roams, the daemon reconnects to a saved Wi-Fi network you
 configured (or the last one that served the portal) and retries the login
-immediately. It never joins an arbitrary network and never stores a Wi-Fi
-password: macOS Keychain, NetworkManager, and Windows WLAN profiles keep it.
+immediately. The daemon never joins an unlisted network and never stores a
+Wi-Fi password: macOS Keychain, NetworkManager, and Windows WLAN profiles keep
+it. `wifi connect SSID --force` is the explicit, interactive exception; it
+joins the network you name and saves it as a target.
 
 | Platform | Service | Health check |
 |---|---|---|
@@ -141,16 +145,20 @@ omada-autologin setup --username 24105157001 --password 'your-password'
 | Option | Meaning |
 |---|---|
 | `--host H` | Omada controller/gateway host (default `192.168.1.3`). |
-| `--username U` | Portal username / registration number. Its last 3 digits rotate. |
+| `--username U` | Portal username / registration number. Its last 3 digits rotate by default. |
 | `--random-only` | Explicitly send the generated suffix as the whole username, with no prefix. |
-| `--interval SECONDS` | Check interval while online. |
+| `--fixed` | Keep the username exactly as given and disable suffix rotation. |
+| `--portal-url URL` | Optional last-known-good portal entry URL for the fallback path. |
+| `--interval SECONDS` | Check interval while online. Also applies to an existing config. |
 | `--no-login` | Skip the initial login test. |
 | `--no-service` | Configure and test, but do not install the daemon. |
-| `--force` | Allow changing an existing config. |
+| `--force` | Required to change username, password, host, portal URL, or rotation on an existing config. |
 
-Re-running `setup` keeps the existing config, tests the portal again, and
-restarts the service, so it also works as an "apply and restart" command. The
-same values again are a no-op; different credentials or hosts need `--force` so
+Re-running `setup` without config flags tests the portal again and restarts the
+service, so it also works as an "apply and restart" command. With `--force` it
+merges only the flags you pass into the existing config; fields such as
+`wifi`, `check_urls`, retry tuning, and `login_attempts` are preserved instead
+of being reset to defaults. Different credentials or hosts need `--force` so
 nothing is replaced silently.
 
 To do the same steps by hand:
@@ -190,7 +198,7 @@ new process on a timer.
 | Offline or rejected | 5 s, then 10, 20, 40, capped at 60 s |
 | Recovered | back to 60 s |
 | Linux link/address change | immediately (netlink wake) |
-| macOS/Windows link, IP, gateway or MAC change | within 2 s (fingerprint poll) |
+| macOS/Windows link, IP, MAC or primary-interface change | within 2 s (fingerprint poll) |
 | Five consecutive failed checks | login attempts pause for 5 minutes; health checks continue |
 | Daemon crash | service manager restarts it |
 
@@ -295,9 +303,9 @@ Example:
 | `username_rotation` | New configs enable it. On each login a number from `min` to `max` replaces the trailing `digits` characters of `username`. Set `enabled` to `false` to keep one fixed username. |
 | `username_rotation.suffix_only` | Explicit opt-in for an **empty** `username`: the generated number is the whole username. Defaults to false, so a missing username is a configuration error rather than a silent suffix-only login. |
 | `wifi` | Optional automatic reconnect. `ssids` lists networks to try, in order; the last SSID that successfully served the portal is also remembered. `prefer` switches even when another network has internet; `reset_on_stall` power-cycles the radio after repeated failures (macOS/Linux). Passwords are never stored here. |
-| `login_attempts` | Usernames to try in one check when the portal retries are safe (default 3, max 10). Wrong-password and unsupported-auth failures stop immediately. |
-| `login_settle_seconds` | How long to wait for internet after the portal accepts a login (default 8, 2–30). |
-| `portal_url` | Optional seed URL used when the gateway's logout page cannot be parsed. The last successful URL is also remembered in `state.json`. |
+| `login_attempts` | Usernames to try in one check when the portal retries are safe (1–10; `0` or omitted uses 3). Wrong-password and unsupported-auth failures stop immediately. |
+| `login_settle_seconds` | How long to wait for internet after the portal accepts a login (2–30; `0` or omitted uses 8). |
+| `portal_url` | Optional seed URL used when the gateway's interception/redirect page cannot be parsed. The last successful URL is also remembered in `state.json`. |
 | `portal_hosts` | Allow-list of controller hosts. Credentials are **only** sent to these hosts. Add the IP/hostname of your controller. |
 | `check_urls` | Plain-HTTP URLs intercepted by the captive portal. HTTPS checks are bypassed by most gateways and are less useful. |
 | `interval_seconds` | Online health-check interval. Minimum 5, default 60. |
@@ -375,7 +383,10 @@ omada-autologin wifi off                     # disable auto-reconnect
 Targets are tried in order when the wireless link is down. The last SSID that
 successfully served the portal is appended automatically, so a network learned
 once survives a config rewrite. The daemon never scans for and joins arbitrary
-networks.
+networks. SSID matching is case-insensitive here, while the spelling already
+known to the OS or config is the one sent in the join request. `wifi remove`
+also clears that learned last-good SSID, so a removed target does not come back
+on the next daemon cycle.
 
 `prefer: true` lets a configured target replace a working non-target network.
 Leave it off (the default) unless you specifically want the laptop to leave a
@@ -387,7 +398,9 @@ After a Wi-Fi reconnect the daemon clears the old failure cooldown and runs a
 check immediately. It also drops a cached portal URL when the client MAC
 changes, because the controller would otherwise reject the old `cid`.
 
-Use a different config file with `--config PATH` on any command.
+Use a different config file with `--config PATH` on any command. For `wifi`
+the flag may go before or after the subcommand (`wifi --config PATH add SSID`
+and `wifi add SSID --config PATH` are equivalent).
 
 `install --interval N` **writes** `N` to `interval_seconds` and then installs
 the service. Editing the config later only needs a reload:
@@ -402,7 +415,7 @@ launchctl kickstart -k gui/$(id -u)/com.omada.autologin   # macOS, restarts
 
 | Command | Purpose |
 |---|---|
-| `setup` | Explicit form of the no-argument command: create the config if needed, test the portal, then install and start the daemon. `--password`, `--host`, `--username`, `--random-only`, `--interval`, `--no-login`, `--no-service`, `--force`. |
+| `setup` | Explicit form of the no-argument command: create the config if needed, test the portal, then install and start the daemon. `--password`, `--host`, `--username`, `--random-only`, `--fixed`, `--portal-url`, `--interval`, `--no-login`, `--no-service`, `--force`. On an existing config, `--force` merges supplied flags instead of resetting unrelated fields. |
 | `init` | Create config only. It prompts for the username and password in a terminal. Flags: `--username`, `--password`, `--host`, `--portal-url`, `--random-range`, `--rotate-last`, `--rotate-min`, `--rotate-max`, `--fixed`, `--random-only`, `--force`. |
 | `once` | One check: log in only if the network is captive. `--force` logs in even when online; `--dry-run` prints the request without sending credentials; `--url` uses a specific portal URL. |
 | `login` | Same as `once --force`. |
@@ -410,7 +423,7 @@ launchctl kickstart -k gui/$(id -u)/com.omada.autologin   # macOS, restarts
 | `status` | Show online state, discovered/cached portal URL, Wi-Fi interface/SSID/MAC, username rotation, config and log paths, failure count. `--json` for machines. |
 | `discover` | Print the portal entry URL, if one is visible. |
 | `randomize` | Enable or change username rotation on an existing config: `--range 001-112` (default) or `--off`. |
-| `wifi` | Inspect or manage reconnect targets: `status`, `scan`, `connect SSID`, `add SSID`, `remove SSID`, `on`, `off`. Passwords are never stored; the network must already be saved in the OS. |
+| `wifi` | Inspect or manage reconnect targets: `status [--json]`, `scan`, `connect SSID [--force]`, `add SSID`, `remove SSID`, `on`, `off`. Passwords are never stored; the network must already be saved in the OS unless `connect --force` is used. `remove` also forgets the learned last-good SSID. |
 | `install` | Install the native daemon service. `--interval` persists a new interval to config first. |
 | `uninstall` | Remove the background service. The config is kept. |
 | `version` | Print version. |
@@ -553,6 +566,12 @@ journalctl --user -u omada-autologin -f                        # Linux service
 `portal_hosts`. Add the controller's IP or hostname. This guard exists so
 credentials can never be sent to an unrelated host.
 
+**`getPortalPageSetting returned HTTP 500` with an HTML body** — an
+`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` in the environment is intercepting the
+LAN request. Portal and connectivity requests bypass proxies by design, so
+rebuild/upgrade the binary if you see an "Internal Privoxy Error" page; the
+error means an older build honoured the proxy.
+
 **`errorCode -41525`** — wrong password.
 
 **`errorCode -41526`** — the controller considers the client stale or the
@@ -632,11 +651,15 @@ Remove-Item "$env:APPDATA\omada-autologin" -Recurse -Force
 ## Security
 
 - The config is written with mode `0600`; the containing directory is `0700`.
-- Credentials are sent only to hosts in `portal_hosts`.
+- Credentials are sent only to hosts in `portal_hosts`, directly. Portal and
+  captive-check requests ignore `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`
+  so a local proxy never sees the password or hides the interception page.
 - Username rotation is bounded to the configured numeric range; it never sends
   a username outside that range. Use it only for accounts you administer.
 - Wi-Fi recovery uses only profiles already saved in the OS. The tool never
-  stores or asks for a Wi-Fi password and never joins an unlisted network.
+  stores or asks for a Wi-Fi password. The daemon never joins an unlisted
+  network; only an explicit interactive `wifi connect SSID --force` can do
+  that, and it records the SSID as a target.
 - The portal's self-signed HTTPS certificate is accepted **only** for portal
   requests. Connectivity probes use normal certificate verification.
 - No telemetry, cloud service, or third-party API is involved.

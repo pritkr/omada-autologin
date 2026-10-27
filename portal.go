@@ -191,6 +191,10 @@ func (p *PortalContext) contextFields() map[string]any {
 
 func newDiscoveryClient(timeout time.Duration) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// A captive-portal check must observe the local link, not whatever an
+	// HTTP proxy answers. The environment here often carries a proxy from a
+	// VPN or developer shell; using it can hide the interception page.
+	tr.Proxy = nil
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: tr,
@@ -203,6 +207,10 @@ func newDiscoveryClient(timeout time.Duration) *http.Client {
 
 func newPortalClient(timeout time.Duration, allowedHosts []string) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Credentials must go straight to the portal. Honouring HTTP(S)_PROXY
+	// would hand the password to a local proxy (and break the login when the
+	// proxy cannot reach the LAN address).
+	tr.Proxy = nil
 	// Omada controllers ship a self-signed certificate. Portal hosts are
 	// allow-listed above; no other host ever receives credentials.
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec

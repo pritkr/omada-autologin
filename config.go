@@ -414,6 +414,9 @@ func loadConfig(path string) (*Config, error) {
 }
 
 func saveConfig(path string, c *Config) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("config path is empty")
+	}
 	c.applyDefaults()
 	if err := c.validate(); err != nil {
 		return err
