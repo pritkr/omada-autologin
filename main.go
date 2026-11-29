@@ -36,6 +36,7 @@ type app struct {
 	lastNetMAC      string
 	lastWiFiAttempt time.Time
 	wifiFailures    int
+	netChanged      bool
 }
 
 type onceOptions struct {
@@ -937,6 +938,13 @@ func cmdRun(args []string) int {
 		if runErr != nil && verbose {
 			fmt.Fprintln(os.Stderr, "error:", runErr)
 		}
+		if a.netChanged {
+			// A real link/address/route transition should retry quickly even
+			// if the first check after it fails. Scan-only wakes leave the
+			// fingerprint unchanged and must not reset the backoff.
+			retry = a.cfg.retryMin()
+			a.netChanged = false
+		}
 		delay, next := a.nextDelay(out, runErr, retry)
 		retry = next
 
@@ -953,9 +961,7 @@ func cmdRun(args []string) int {
 					default:
 					}
 				}
-				a.state.clearFailures()
-				retry = a.cfg.retryMin()
-				a.log.Printf("network change detected; checking now")
+				a.log.Printf("network watcher wake; checking now")
 				break wait
 			case s := <-sig:
 				if reload != nil && s == reload {

@@ -21,6 +21,7 @@ type Logger struct {
 	file    *os.File
 	verbose bool
 	path    string
+	size    int64
 }
 
 func newLogger(path string, verbose bool) (*Logger, error) {
@@ -31,24 +32,27 @@ func newLogger(path string, verbose bool) (*Logger, error) {
 	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
 		return nil, fmt.Errorf("create log directory: %w", err)
 	}
-	rotateLog(path)
+	_ = rotateLog(path)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open log: %w", err)
 	}
 	_ = f.Chmod(0o600)
 	l.file = f
+	if info, err := f.Stat(); err == nil {
+		l.size = info.Size()
+	}
 	return l, nil
 }
 
-func rotateLog(path string) {
+func rotateLog(path string) bool {
 	info, err := os.Stat(path)
 	if err != nil || info.Size() <= logRotateAt {
-		return
+		return false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return
+		return false
 	}
 	defer f.Close()
 
@@ -57,17 +61,20 @@ func rotateLog(path string) {
 		keep = info.Size()
 	}
 	if _, err := f.Seek(info.Size()-keep, io.SeekStart); err != nil {
-		return
+		return false
 	}
 	tail, err := io.ReadAll(f)
 	if err != nil {
-		return
+		return false
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, tail, 0o600); err != nil {
-		return
+		return false
 	}
-	_ = os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return false
+	}
+	return true
 }
 
 func (l *Logger) Printf(format string, args ...any) {
@@ -78,10 +85,43 @@ func (l *Logger) Printf(format string, args ...any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file != nil {
-		_, _ = l.file.WriteString(line)
+		if n, err := l.file.WriteString(line); err == nil {
+			l.size += int64(n)
+			if l.size > logRotateAt {
+				l.rotateLocked()
+			}
+		}
 	}
 	if l.verbose {
 		_, _ = os.Stderr.WriteString(line)
+	}
+}
+
+// rotateLocked trims the log and reopens it. The caller holds l.mu. Reopening
+// matters because rotateLog replaces the path with a new inode while the old
+// descriptor would otherwise keep appending to the unlinked file.
+func (l *Logger) rotateLocked() {
+	if l.file == nil {
+		return
+	}
+	_ = l.file.Close()
+	l.file = nil
+	rotated := rotateLog(l.path)
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		l.size = 0
+		return
+	}
+	_ = f.Chmod(0o600)
+	l.file = f
+	if info, err := f.Stat(); err == nil {
+		l.size = info.Size()
+	} else {
+		l.size = 0
+	}
+	if !rotated && l.size > logRotateAt {
+		// Avoid retrying the rewrite on every line when it cannot succeed.
+		l.size = 0
 	}
 }
 

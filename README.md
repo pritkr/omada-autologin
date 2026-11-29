@@ -197,20 +197,23 @@ new process on a timer.
 | Online | 60 s (configurable, minimum 5 s) |
 | Offline or rejected | 5 s, then 10, 20, 40, capped at 60 s |
 | Recovered | back to 60 s |
-| Linux link/address change | immediately (netlink wake) |
+| Linux link/address/route change | immediately (netlink wake) |
 | macOS/Windows link, IP, MAC or primary-interface change | within 2 s (fingerprint poll) |
 | Five consecutive failed checks | login attempts pause for 5 minutes; health checks continue |
 | Daemon crash | service manager restarts it |
 
 On Linux the daemon opens an `AF_NETLINK` route socket and wakes as soon as
-NetworkManager, systemd-networkd, iwd, or `ip link` reports a link or address
-change. A new Wi-Fi association is therefore handled in about a second without
-polling. macOS and Windows get the same behaviour from a 2-second poll of the
-cheap interface fingerprint (wireless interface, IPv4, MAC, primary
-interface); the poll never scans for networks. Any wake clears the
-five-minute failure cooldown, because failures from the previous network
-should not delay the first login on the new one. Both platforms also resume
-immediately after sleep because the pending timer fires on wake.
+NetworkManager, systemd-networkd, iwd, or `ip link` reports a link, address,
+or route change. A new Wi-Fi association is therefore handled in about a
+second without polling. macOS and Windows get the same behaviour from a
+2-second poll of the cheap interface fingerprint (every non-loopback
+interface's name, flags, MAC and IPv4, plus the primary interface); the poll
+never scans for networks. Wi-Fi scans also emit link events, so the watcher may
+wake without a real change; the daemon compares the fingerprint and only
+clears the five-minute failure cooldown when the network actually changed.
+Both platforms recover shortly after sleep:
+Linux normally receives a reassociation event, macOS detects the fingerprint
+within two seconds, and the normal interval is the worst-case fallback.
 
 ### Discovery
 

@@ -55,6 +55,37 @@ func normalizeMAC(s string) string {
 	return strings.ToUpper(s)
 }
 
+// isPlaceholderMAC reports whether s is a stand-in address rather than a real
+// link-layer address. macOS reports 02:00:00:00:00:00 for a Wi-Fi interface
+// using a private address, and drivers report all-zero or broadcast addresses
+// while the link is down. Such a value must never be sent to the portal as the
+// client MAC: the entry URL's cid is the gateway's own view of the client and
+// is authoritative when the OS cannot report the real address.
+func isPlaceholderMAC(s string) bool {
+	hw, err := net.ParseMAC(strings.TrimSpace(strings.ReplaceAll(s, "-", ":")))
+	if err != nil || len(hw) != 6 {
+		return false
+	}
+	allZero, allFF := true, true
+	for _, b := range hw {
+		if b != 0 {
+			allZero = false
+		}
+		if b != 0xff {
+			allFF = false
+		}
+	}
+	// 02:00:00:00:00:00 is macOS's placeholder for a private Wi-Fi address.
+	placeholder := hw[0] == 0x02
+	for _, b := range hw[1:] {
+		if b != 0 {
+			placeholder = false
+			break
+		}
+	}
+	return allZero || allFF || placeholder
+}
+
 func sameMAC(a, b string) bool {
 	a, b = normalizeMAC(a), normalizeMAC(b)
 	return a != "" && a == b
@@ -109,7 +140,13 @@ func interfaceMAC(name string) string {
 	if err != nil || len(iface.HardwareAddr) == 0 {
 		return ""
 	}
-	return normalizeMAC(iface.HardwareAddr.String())
+	mac := normalizeMAC(iface.HardwareAddr.String())
+	if isPlaceholderMAC(mac) {
+		// Treat a stand-in as unknown so callers keep the portal's own cid
+		// instead of overwriting it with 02:00:00:00:00:00.
+		return ""
+	}
+	return mac
 }
 
 // defaultLocalInterface finds the interface used for a routed connection
@@ -236,12 +273,34 @@ func currentClientMAC(cfg *Config) string {
 	return interfaceMAC(wifiInterface(cfg))
 }
 
+// networkFingerprint is a cheap, stable snapshot used to tell a real network
+// transition from a wake caused by a Wi-Fi scan or a transient helper failure.
+// It reads the kernel interface table directly: the old version shelled out to
+// networksetup and route, which intermittently returned empty values on macOS
+// and looked like a network change even though nothing had moved.
 func networkFingerprint() string {
-	iface := detectedWiFiInterface()
-	primary := defaultLocalInterface()
-	return strings.Join([]string{
-		iface, interfaceIPv4(iface), interfaceMAC(iface), primary,
-	}, "|")
+	var parts []string
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			var ips []string
+			addrs, _ := iface.Addrs()
+			for _, a := range addrs {
+				if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil && !ipnet.IP.IsLinkLocalUnicast() {
+					ips = append(ips, ipnet.IP.String())
+				}
+			}
+			sort.Strings(ips)
+			parts = append(parts, fmt.Sprintf("%s:%d:%s:%s",
+				iface.Name, iface.Flags, iface.HardwareAddr, strings.Join(ips, ",")))
+		}
+	}
+	sort.Strings(parts)
+	parts = append(parts, "primary="+defaultLocalInterface())
+	return strings.Join(parts, "|")
 }
 
 func wifiTargets(cfg *Config, st State) []string {
@@ -438,13 +497,21 @@ func (a *app) waitForLink(timeout time.Duration) bool {
 // so the caller can run an immediate check.
 func (a *app) maintainNetwork() bool {
 	fp := networkFingerprint()
-	changed := a.lastNetFP != "" && fp != a.lastNetFP
-	if fp != a.lastNetFP {
-		a.lastNetFP = fp
-	}
+	// Treat the first fingerprint after start as a change: state may carry a
+	// failure cooldown from a previous network, and a restart should not honor
+	// it. Later calls only report real transitions, so scan-induced netlink
+	// wakes (which leave the fingerprint unchanged) do not reset backoff.
+	first := a.lastNetFP == ""
+	changed := first || fp != a.lastNetFP
+	a.lastNetFP = fp
 	if changed {
-		a.log.Printf("network changed: %s", fp)
+		if first {
+			a.log.Printf("network fingerprint: %s", fp)
+		} else {
+			a.log.Printf("network changed: %s", fp)
+		}
 		a.state.clearFailures()
+		a.netChanged = true
 		mac := currentClientMAC(a.cfg)
 		if a.lastNetMAC != "" && mac != "" && !sameMAC(a.lastNetMAC, mac) {
 			a.log.Printf("wifi: client MAC changed (%s -> %s); dropping cached portal URL", a.lastNetMAC, mac)

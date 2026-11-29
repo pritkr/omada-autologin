@@ -42,6 +42,56 @@ func TestWithClientMACRefreshesCIDAndTimestamp(t *testing.T) {
 	}
 }
 
+func TestWithClientMACIgnoresPlaceholder(t *testing.T) {
+	ctx, err := parsePortalURL(liveURL, []string{"192.168.1.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1800000000, 0)
+	for _, placeholder := range []string{
+		"02:00:00:00:00:00",
+		"00:00:00:00:00:00",
+		"FF:FF:FF:FF:FF:FF",
+	} {
+		got := ctx.withClientMAC(placeholder, now)
+		if got.ClientMAC != "AA:BB:CC:DD:EE:FF" {
+			t.Fatalf("%s: client mac = %q, want the portal cid", placeholder, got.ClientMAC)
+		}
+		u, err := url.Parse(got.PortalURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := u.Query().Get("cid"); got != "AA:BB:CC:DD:EE:FF" {
+			t.Fatalf("%s: cid = %q, want AA:BB:CC:DD:EE:FF", placeholder, got)
+		}
+		if got := u.Query().Get("t"); got != "1800000000" {
+			t.Fatalf("%s: t = %q, want 1800000000", placeholder, got)
+		}
+	}
+}
+
+func TestIsPlaceholderMAC(t *testing.T) {
+	for _, mac := range []string{
+		"02:00:00:00:00:00",
+		"02-00-00-00-00-00",
+		"00:00:00:00:00:00",
+		"FF:FF:FF:FF:FF:FF",
+	} {
+		if !isPlaceholderMAC(mac) {
+			t.Errorf("%q should be a placeholder", mac)
+		}
+	}
+	for _, mac := range []string{
+		"AA:CF:8C:E4:D8:55",
+		"2C:7B:A0:56:29:A8",
+		"14:7F:CE:E3:5E:B9",
+	} {
+		if isPlaceholderMAC(mac) {
+			t.Errorf("%q should not be a placeholder", mac)
+		}
+	}
+}
+
 func TestCachedPortalPrefersStateURL(t *testing.T) {
 	dir := t.TempDir()
 	st, err := newStateStore(dir)

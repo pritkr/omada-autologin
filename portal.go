@@ -136,7 +136,9 @@ func numeric(s string) string {
 // withClientMAC returns a copy refreshed for the current interface MAC and
 // timestamp. Cached Omada entry URLs embed the client MAC (cid) and were often
 // issued for a previous private Wi-Fi address; reusing them makes the portal
-// reject the login with "invalid client".
+// reject the login with "invalid client". A placeholder address reported by
+// the OS (for example macOS's 02:00:00:00:00:00 for a private Wi-Fi address)
+// is ignored so the cid the gateway issued is kept.
 func (p *PortalContext) withClientMAC(mac string, now time.Time) *PortalContext {
 	if p == nil {
 		return nil
@@ -147,7 +149,7 @@ func (p *PortalContext) withClientMAC(mac string, now time.Time) *PortalContext 
 		return &cp
 	}
 	q := u.Query()
-	if mac != "" {
+	if mac != "" && !isPlaceholderMAC(mac) {
 		cp.ClientMAC = normalizeMAC(mac)
 		set := false
 		for _, key := range []string{"cid", "clientMac", "client_mac"} {
