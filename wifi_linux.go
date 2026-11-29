@@ -105,6 +105,14 @@ func wifiCurrentSSID(iface string) string {
 		if _, v, ok := strings.Cut(out, ":"); ok {
 			v = strings.TrimSpace(v)
 			if v != "" && v != "--" {
+				// GENERAL.CONNECTION is the profile name, not the SSID. A
+				// band-locked profile is commonly named after its band (for
+				// example "Campus-2.4GHz") while both profiles carry the same
+				// SSID. Returning the profile name makes the portal's ssid
+				// check reject a valid cached entry URL.
+				if ssid := nmcliProfileSSID(v); ssid != "" {
+					return ssid
+				}
 				return v
 			}
 		}
@@ -125,6 +133,33 @@ func wifiCurrentSSID(iface string) string {
 		}
 	}
 	return ""
+}
+
+// nmcliProfileSSID resolves a NetworkManager profile name to the SSID it
+// actually joins. Profile names are free-form; only 802-11-wireless.ssid is
+// the network the portal sees.
+func nmcliProfileSSID(name string) string {
+	out, err := runCommandTimeout(5*time.Second, "nmcli", "-t", "-f", "802-11-wireless.ssid", "connection", "show", "id", name)
+	if err != nil {
+		return ""
+	}
+	if _, v, ok := strings.Cut(out, ":"); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// wifiProfilesForSSID lists saved NetworkManager profiles that join the given
+// SSID. A campus often stores one band-locked profile per band, so a profile
+// name may not match the SSID at all.
+func wifiProfilesForSSID(ssid string) []string {
+	var names []string
+	for _, name := range wifiKnownSSIDs("") {
+		if sameSSID(nmcliProfileSSID(name), ssid) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func wifiKnownSSIDs(iface string) []string {
@@ -185,6 +220,20 @@ func wifiConnectSSID(iface, ssid string) error {
 			errs = append(errs, out)
 		} else {
 			errs = append(errs, err.Error())
+		}
+		// Band-locked profiles can be named after the band rather than the
+		// SSID. When the generic SSID profile cannot reach an AP (for example
+		// 5 GHz is out of range), activate the saved profile that joins the
+		// same SSID on the other band.
+		for _, profile := range wifiProfilesForSSID(ssid) {
+			if sameSSID(profile, ssid) {
+				continue
+			}
+			if out3, err3 := runCommandTimeout(35*time.Second, "nmcli", "--wait", "30", "connection", "up", "id", profile); err3 == nil {
+				return nil
+			} else if out3 != "" {
+				errs = append(errs, out3)
+			}
 		}
 	}
 	if _, err := exec.LookPath("iwctl"); err == nil && iface != "" {

@@ -37,6 +37,7 @@ type app struct {
 	lastWiFiAttempt time.Time
 	wifiFailures    int
 	netChanged      bool
+	lastCheckErr    string
 }
 
 type onceOptions struct {
@@ -935,8 +936,19 @@ func cmdRun(args []string) int {
 	retry := a.cfg.retryMin()
 	for {
 		out, runErr := a.once(onceOptions{})
-		if runErr != nil && verbose {
-			fmt.Fprintln(os.Stderr, "error:", runErr)
+		if runErr != nil {
+			// The service runs without --verbose, so a silent probe failure
+			// looks like a daemon that does nothing. Log each distinct error
+			// once instead of repeating it on every retry.
+			if runErr.Error() != a.lastCheckErr {
+				a.log.Printf("check failed: %v", runErr)
+				a.lastCheckErr = runErr.Error()
+			}
+			if verbose {
+				fmt.Fprintln(os.Stderr, "error:", runErr)
+			}
+		} else {
+			a.lastCheckErr = ""
 		}
 		if a.netChanged {
 			// A real link/address/route transition should retry quickly even
