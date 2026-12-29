@@ -1,6 +1,6 @@
-/omada-autologin
-/omada-autologin.exe
-/omada-autologin-*
-/dist/
-*.log
+# Blood store & build outputs
+.blood/
+dist/
+omada-autologin
+*.out
 .DS_Store

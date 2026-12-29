@@ -3,54 +3,85 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: ${{ matrix.goos }}/${{ matrix.goarch }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os_name }}/${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { goos: linux, goarch: amd64 }
-          - { goos: linux, goarch: arm64 }
-          - { goos: darwin, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
-          - { goos: windows, goarch: amd64 }
-          - { goos: windows, goarch: arm64 }
+          - { runner: ubuntu-latest, os_name: linux, arch: amd64, ext: "" }
+          - { runner: ubuntu-24.04-arm, os_name: linux, arch: arm64, ext: "" }
+          - { runner: macos-15, os_name: darwin, arch: arm64, ext: "" }
+          - { runner: windows-latest, os_name: windows, arch: amd64, ext: ".exe" }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Build archive
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
-          VERSION: ${{ github.ref_name }}
+
+      - name: Install Blood (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
+          pwsh -File install-blood.ps1 -Version latest
+          echo "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
+          OS_NAME: ${{ matrix.os_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
           mkdir -p dist
-          ext=""
-          if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-          pkg="omada-autologin_${VERSION}_${GOOS}_${GOARCH}"
+          pkg="omada-autologin_${VERSION}_${OS_NAME}_${ARCH}"
           mkdir -p "dist/${pkg}"
-          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "dist/${pkg}/omada-autologin${ext}" .
+          blood test
+          blood check
+          blood lint
+          blood build --release -o "dist/${pkg}/omada-autologin"
           cp README.md LICENSE "dist/${pkg}/"
-          if [ "$GOOS" = "windows" ]; then
-            (cd dist && zip -qr "${pkg}.zip" "${pkg}")
-          else
-            (cd dist && tar -czf "${pkg}.tar.gz" "${pkg}")
-          fi
+          (cd dist && tar -czf "${pkg}.tar.gz" "${pkg}")
           rm -rf "dist/${pkg}"
+
+      - name: Build archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+          OS_NAME: ${{ matrix.os_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $pkg = "omada-autologin_$($env:VERSION)_$($env:OS_NAME)_$($env:ARCH)"
+          New-Item -ItemType Directory -Force -Path "dist\$pkg" | Out-Null
+          blood test
+          blood check
+          blood lint
+          blood build --release -o "dist\$pkg\omada-autologin.exe"
+          Copy-Item README.md, LICENSE "dist\$pkg\"
+          Compress-Archive -Path "dist\$pkg" -DestinationPath "dist\$pkg.zip"
+          Remove-Item -Recurse -Force "dist\$pkg"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.goos }}-${{ matrix.goarch }}
+          name: ${{ matrix.os_name }}-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 

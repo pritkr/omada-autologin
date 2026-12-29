@@ -1,0 +1,494 @@
+// CLI entrypoint for omada-autologin (Blood rewrite).
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let res = try std.sys.Stdio.write_out(line)
+    if res is .Err(_) {}
+}
+
+priv fn save_state_best_effort(path: str, st: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let res = try save_state_file(path, st)
+    if res is .Err(_) {
+        std.sys.Stdio.eprintln("warning: failed to persist state to $path")
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    println("omada-autologin ($APP_VERSION)")
+    println("Keep a TP-Link Omada captive-portal session alive.")
+    println("")
+    println("Usage:")
+    println("  omada-autologin <command> [flags]")
+    println("")
+    println("Commands:")
+    println("  init         Write initial config (--username, --password, --host, --fixed, --random-only, --interval)")
+    println("  setup        Configure, test login, and install service (--no-login, --no-service, --force)")
+    println("  once         Probe and authenticate once (--dry-run)")
+    println("  login        Authenticate against an explicit --url (--dry-run)")
+    println("  run          Run the long-lived adaptive daemon")
+    println("  discover     Probe the network and print detected portal context")
+    println("  status       Show config, state, and Wi-Fi status (--json)")
+    println("  randomize    Configure username suffix rotation (--range 001-112 | --off | --on | --suffix-only)")
+    println("  wifi         Manage Wi-Fi recovery (status | add SSID | remove SSID | connect SSID | enable | disable)")
+    println("  install      Install and start background service")
+    println("  uninstall    Stop and remove background service")
+    println("  version      Print version")
+    println("  help         Show this help")
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        let prefix = name.clone()
+        prefix.push("=")
+        if args[i].starts_with(prefix) {
+            return .Some(args[i][prefix.len()..args[i].len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_config_path(args: Vec<str>) -> str needs { std.sys.Env } {
+    if flag_value(args, "--config") is .Some(p) {
+        return p
+    }
+    default_config_path()
+}
+
+priv fn load_or_default_config(cfg_path: str) -> Config needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return default_config()
+    }
+    load_config_file(cfg_path) catch {
+        ConfigError.NotFound { .. } => default_config()
+        ConfigError.Invalid { .. } => default_config()
+        ConfigError.Io { .. } => default_config()
+    }
+}
+
+priv fn cmd_init_or_setup(args: Vec<str>, is_setup: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, HttpTransport, WifiOps } {
+    let cfg_path = resolve_config_path(args)
+    let cfg = load_or_default_config(cfg_path)
+
+    if flag_value(args, "--host") is .Some(h) {
+        cfg.portal_hosts = [h]
+    }
+    if flag_value(args, "--username") is .Some(u) {
+        cfg.username = u
+    }
+    if flag_value(args, "--password") is .Some(p) {
+        cfg.password = p
+    }
+    if flag_value(args, "--portal-url") is .Some(u) {
+        cfg.portal_url = u
+    }
+    if flag_value(args, "--interval") is .Some(iv) {
+        let parsed = std.num.parse_u64(iv) catch {
+            std.Malformed { .. } => cfg.interval_seconds
+            std.Overflow { .. } => cfg.interval_seconds
+        }
+        if parsed >= MIN_INTERVAL_SECS {
+            cfg.interval_seconds = parsed
+        }
+    }
+    if has_flag(args, "--fixed") {
+        cfg.username_rotation = .Some(UsernameRotation { enabled: false, digits: DEFAULT_SUFFIX_DIGITS, min: 1, max: DEFAULT_SUFFIX_MAX, suffix_only: false })
+    }
+    if has_flag(args, "--random-only") {
+        cfg.username = ""
+        cfg.username_rotation = .Some(UsernameRotation { enabled: true, digits: DEFAULT_SUFFIX_DIGITS, min: 1, max: DEFAULT_SUFFIX_MAX, suffix_only: true })
+    }
+
+    cfg = normalize_config(move cfg)
+    let v = try validate_config(cfg)
+    if v is .Err(ConfigError.Invalid { msg }) {
+        std.sys.Stdio.eprintln("config error: $msg")
+        return 1
+    }
+
+    let saved = try save_config_file(cfg_path, cfg)
+    if saved is .Err(_) {
+        std.sys.Stdio.eprintln("failed to save config to $cfg_path")
+        return 1
+    }
+    println("saved config: $cfg_path")
+
+    if is_setup && !has_flag(args, "--no-login") {
+        let st_path = state_path_for(cfg_path)
+        let st = load_state_file(st_path)
+        let rot = UsernameRotator.from_sys_random()
+        let now_unix = std.sys.Clock.now() / 1000000000
+        let outcome = run_check_cycle(cfg, mut st, mut rot, false, now_unix)
+        save_state_best_effort(st_path, st)
+        match outcome {
+            .AlreadyOnline => println("network is already online")
+            .LoggedIn { method_name, username, .. } => println("logged in via $method_name as $username")
+            .DryRunOk { .. } => {}
+            .InCooldown { fail_count } => println("in cooldown (fail_count=$fail_count)")
+            .Failed { detail } => std.sys.Stdio.eprintln("initial login check failed: $detail")
+        }
+    }
+
+    if is_setup && !has_flag(args, "--no-service") {
+        let installed = try install_service(cfg_path)
+        match installed {
+            .Ok(path) => println("installed service: $path")
+            .Err(_) => std.sys.Stdio.eprintln("warning: could not install background service")
+        }
+    }
+    0
+}
+
+priv fn cmd_once(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, HttpTransport, WifiOps } {
+    let cfg_path = resolve_config_path(args)
+    let cfg = load_config_file(cfg_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("config not found at $cfg_path; run omada-autologin init first")
+            return 1
+        }
+    }
+    let dry_run = has_flag(args, "--dry-run")
+    let st_path = state_path_for(cfg_path)
+    let st = load_state_file(st_path)
+    let rot = UsernameRotator.from_sys_random()
+    let now_unix = std.sys.Clock.now() / 1000000000
+
+    // Explicit --url login path
+    if flag_value(args, "--url") is .Some(raw_url) {
+        let ctx = parse_portal_url(raw_url, cfg.portal_hosts) catch {
+            PortalError.Invalid { msg } => {
+                std.sys.Stdio.eprintln("invalid portal URL: $msg")
+                return 1
+            }
+            PortalError.HostNotAllowed { host } => {
+                std.sys.Stdio.eprintln("host $host is not in portal_hosts")
+                return 1
+            }
+        }
+        let username = rot.next(cfg) catch {
+            RotationError.Invalid { msg } => {
+                std.sys.Stdio.eprintln("username rotation error: $msg")
+                return 1
+            }
+        }
+        let res = try authenticate_once(cfg, ctx, username, dry_run)
+        return match res {
+            .Ok(.Authenticated { method_name, username: u, portal_url }) => {
+                st = st.record_success(now_unix, portal_url, ctx.ssid)
+                save_state_best_effort(st_path, st)
+                println("authenticated via $method_name as $u ($portal_url)")
+                0
+            }
+            .Ok(.DryRun { method_name, username: u, masked_payload, .. }) => {
+                println("dry-run: method=$method_name username=$u payload=$masked_payload")
+                0
+            }
+            .Err(.Fatal { msg }) => { std.sys.Stdio.eprintln("failed: $msg"); 1 }
+            .Err(.Retryable { msg, .. }) => { std.sys.Stdio.eprintln("failed: $msg"); 1 }
+        }
+    }
+
+    let outcome = run_check_cycle(cfg, mut st, mut rot, dry_run, now_unix)
+    if !dry_run {
+        save_state_best_effort(st_path, st)
+    }
+
+    match outcome {
+        .AlreadyOnline => {
+            println("online")
+            0
+        }
+        .LoggedIn { method_name, username, portal_url } => {
+            println("authenticated via $method_name as $username ($portal_url)")
+            0
+        }
+        .DryRunOk { method_name, username, masked_payload } => {
+            println("dry-run: method=$method_name username=$username payload=$masked_payload")
+            0
+        }
+        .InCooldown { fail_count } => {
+            println("in cooldown after $fail_count failures")
+            1
+        }
+        .Failed { detail } => {
+            std.sys.Stdio.eprintln("failed: $detail")
+            1
+        }
+    }
+}
+
+priv fn cmd_discover(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, HttpTransport } {
+    let cfg_path = resolve_config_path(args)
+    let cfg = load_or_default_config(cfg_path)
+    match probe_network(cfg) {
+        .Online { checked_url, status } => {
+            println("online ($checked_url -> HTTP $status)")
+            0
+        }
+        .Captive { ctx, found_url, .. } => {
+            println("captive portal detected:")
+            println("  url:    $found_url")
+            println("  origin: ${ctx.origin}")
+            println("  cid:    ${ctx.client_mac}")
+            println("  ap:     ${ctx.ap_mac}")
+            println("  ssid:   ${ctx.ssid}")
+            0
+        }
+        .CaptiveUnparseable { checked_url, detail, .. } => {
+            println("captive portal unparseable ($checked_url): $detail")
+            1
+        }
+        .Offline { checked_url, detail } => {
+            println("offline ($checked_url): $detail")
+            1
+        }
+    }
+}
+
+priv fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, WifiOps } {
+    let cfg_path = resolve_config_path(args)
+    let st_path = state_path_for(cfg_path)
+    let st = load_state_file(st_path)
+    if has_flag(args, "--json") {
+        let raw = std.json.encode(st)
+        let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+        println(pretty)
+        return 0
+    }
+    let wifi_st = WifiOps.current_status("")
+    println("config:       $cfg_path")
+    println("state:        $st_path")
+    println("fail_count:   ${st.fail_count}")
+    println("last_ssid:    ${st.last_ssid}")
+    println("last_error:   ${st.last_error}")
+    println("wifi_iface:   ${wifi_st.iface}")
+    println("wifi_ssid:    ${wifi_st.ssid}")
+    println("wifi_mac:     ${wifi_st.mac}")
+    0
+}
+
+priv fn cmd_randomize(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = resolve_config_path(args)
+    let cfg = load_config_file(cfg_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("config not found at $cfg_path")
+            return 1
+        }
+    }
+    let rot = cfg.username_rotation ?? UsernameRotation {}
+    if has_flag(args, "--off") {
+        rot.enabled = false
+    } else if has_flag(args, "--on") {
+        rot.enabled = true
+    }
+    if has_flag(args, "--suffix-only") {
+        rot.suffix_only = true
+        rot.enabled = true
+    }
+    if flag_value(args, "--range") is .Some(raw_range) {
+        let parsed = parse_suffix_range(raw_range) catch {
+            RotationError.Invalid { msg } => {
+                std.sys.Stdio.eprintln("invalid range: $msg")
+                return 1
+            }
+        }
+        rot.enabled = true
+        rot.digits = parsed.digits
+        rot.min = parsed.min
+        rot.max = parsed.max
+    }
+    cfg.username_rotation = .Some(rot)
+    let saved = try save_config_file(cfg_path, cfg)
+    if saved is .Err(_) {
+        std.sys.Stdio.eprintln("failed to save config")
+        return 1
+    }
+    println("username rotation updated (enabled=${rot.enabled} range=${rot.min}-${rot.max} digits=${rot.digits})")
+    0
+}
+
+priv fn cmd_wifi(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, WifiOps } {
+    let sub = if args.len() > 1 { args[1] } else { "status" }
+    let cfg_path = resolve_config_path(args)
+    if sub == "status" {
+        let st = WifiOps.current_status("")
+        println("interface: ${st.iface}")
+        println("connected: ${st.connected}")
+        println("ssid:      ${st.ssid}")
+        println("mac:       ${st.mac}")
+        return 0
+    }
+    if sub == "connect" && args.len() > 2 {
+        let ssid = args[2]
+        if WifiOps.reconnect("", ssid) {
+            println("connected to $ssid")
+            return 0
+        }
+        std.sys.Stdio.eprintln("failed to connect to $ssid")
+        return 1
+    }
+    let cfg = load_config_file(cfg_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("config not found at $cfg_path")
+            return 1
+        }
+    }
+    let wcfg = cfg.wifi ?? WiFiConfig {}
+    if sub == "enable" {
+        wcfg.enabled = true
+    } else if sub == "disable" {
+        wcfg.enabled = false
+    } else if sub == "add" && args.len() > 2 {
+        let ssid = args[2]
+        if !wcfg.ssids.contains(ssid) {
+            wcfg.ssids.push(ssid.clone())
+        }
+    } else if sub == "remove" && args.len() > 2 {
+        let target = args[2]
+        let kept: Vec<str> = []
+        for i in 0..wcfg.ssids.len() {
+            if wcfg.ssids[i] != target {
+                kept.push(wcfg.ssids[i].clone())
+            }
+        }
+        wcfg.ssids = kept
+    } else {
+        std.sys.Stdio.eprintln("usage: omada-autologin wifi <status|add SSID|remove SSID|connect SSID|enable|disable>")
+        return 1
+    }
+    cfg.wifi = .Some(wcfg)
+    let saved = try save_config_file(cfg_path, cfg)
+    if saved is .Err(_) {
+        std.sys.Stdio.eprintln("failed to save config")
+        return 1
+    }
+    println("wifi config updated")
+    0
+}
+
+priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, HttpTransport, WifiOps } {
+    let cfg_path = resolve_config_path(args)
+    let cfg = load_config_file(cfg_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("config not found at $cfg_path")
+            return 1
+        }
+    }
+    let st_path = state_path_for(cfg_path)
+    let st = load_state_file(st_path)
+    let rot = UsernameRotator.from_sys_random()
+    let sched = BackoffSchedule.from_config(cfg)
+    let iface = if cfg.wifi is .Some(w) { w.interface.clone() } else { "" }
+    let last_fp = WifiOps.network_fingerprint(iface)
+
+    println("omada-autologin daemon started (interval=${cfg.interval_seconds}s)")
+    while true {
+        let now_unix = std.sys.Clock.now() / 1000000000
+        let outcome = run_check_cycle(cfg, mut st, mut rot, false, now_unix)
+        save_state_best_effort(st_path, st)
+
+        let wait_secs = match outcome {
+            .AlreadyOnline => sched.on_online()
+            .LoggedIn { method_name, username, .. } => {
+                println("logged in via $method_name as $username")
+                sched.on_online()
+            }
+            .DryRunOk { .. } => sched.on_online()
+            .InCooldown { .. } => sched.on_failure()
+            .Failed { detail } => {
+                std.sys.Stdio.eprintln("check failed: $detail")
+                sched.on_failure()
+            }
+        }
+
+        let elapsed: u64 = 0
+        while elapsed < wait_secs {
+            let step: u64 = if (wait_secs - elapsed) < 2 { wait_secs - elapsed } else { 2 }
+            std.sys.Clock.sleep(std.time.seconds(step.to_i64()))
+            elapsed += step
+            let fp = WifiOps.network_fingerprint(iface)
+            if fp != last_fp {
+                last_fp = fp
+                st = st.clear_failures()
+                sched.on_network_change()
+                break
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, HttpTransport.Curl, WifiOps.Live } {
+        let args = std.os.args()
+        if args.is_empty() {
+            print_usage()
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "help" || cmd == "-h" || cmd == "--help" {
+            print_usage()
+            return 0
+        }
+        if cmd == "version" || cmd == "-v" || cmd == "--version" {
+            println("$APP_NAME $APP_VERSION")
+            return 0
+        }
+        if cmd == "init" {
+            return cmd_init_or_setup(args, false)
+        }
+        if cmd == "setup" {
+            return cmd_init_or_setup(args, true)
+        }
+        if cmd == "once" || cmd == "login" {
+            return cmd_once(args)
+        }
+        if cmd == "discover" {
+            return cmd_discover(args)
+        }
+        if cmd == "status" {
+            return cmd_status(args)
+        }
+        if cmd == "randomize" {
+            return cmd_randomize(args)
+        }
+        if cmd == "wifi" {
+            return cmd_wifi(args)
+        }
+        if cmd == "run" {
+            return cmd_run(args)
+        }
+        if cmd == "install" {
+            let cfg_path = resolve_config_path(args)
+            let res = try install_service(cfg_path)
+            return match res {
+                .Ok(p) => { println("installed service: $p"); 0 }
+                .Err(_) => { std.sys.Stdio.eprintln("failed to install service"); 1 }
+            }
+        }
+        if cmd == "uninstall" {
+            if uninstall_service() {
+                println("uninstalled service")
+            } else {
+                println("service not installed")
+            }
+            return 0
+        }
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        print_usage()
+        1
+    }
+}

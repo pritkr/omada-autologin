@@ -1,0 +1,80 @@
+priv layer MockHttpCaptiveSuccess: HttpTransport {
+    fn get(url: str, timeout_secs: u64) -> HttpResponse fails { TransportError } {
+        let _ = url
+        let _ = timeout_secs
+        HttpResponse {
+            status: 302,
+            location: "https://192.168.1.3:8843/portal/entry?cid=AA-BB-CC-DD-EE-FF&ap=11-22-33-44-55-66&ssid=CampusWiFi&rid=1",
+            body: "",
+        }
+    }
+
+    fn post_json(url: str, referer: str, body: str, timeout_secs: u64, allow_insecure_tls: bool) -> HttpResponse fails { TransportError } {
+        let _ = referer
+        let _ = body
+        let _ = timeout_secs
+        let _ = allow_insecure_tls
+        if url.ends_with("/portal/getPortalPageSetting") {
+            return HttpResponse {
+                status: 200,
+                location: "",
+                body: "{\"errorCode\":0,\"msg\":\"ok\",\"result\":{\"authType\":2}}",
+            }
+        }
+        HttpResponse {
+            status: 200,
+            location: "",
+            body: "{\"errorCode\":0,\"msg\":\"Operation succeeded.\"}",
+        }
+    }
+}
+
+priv layer MockWifiIdle: WifiOps {
+    fn current_status(iface: str) -> WifiStatus {
+        WifiStatus { iface: iface.clone(), ssid: "CampusWiFi", mac: "AA-BB-CC-DD-EE-FF", connected: true }
+    }
+    fn reconnect(iface: str, ssid: str) -> bool {
+        let _ = iface
+        let _ = ssid
+        false
+    }
+    fn network_fingerprint(iface: str) -> str {
+        let _ = iface
+        "fp-1"
+    }
+}
+
+test "end-to-end check cycle discovers portal, resolves radius auth, and updates state" {
+    provide { MockHttpCaptiveSuccess, MockWifiIdle } {
+        let cfg = default_config()
+        cfg.username = "24105157001"
+        cfg.password = "secret"
+        let st = default_state()
+        let rot = UsernameRotator.new(99)
+
+        let outcome = run_check_cycle(cfg, mut st, mut rot, false, 1700000000)
+        assert(outcome is .LoggedIn { .. })
+        assert(st.fail_count == 0)
+        assert(st.last_ssid == "CampusWiFi")
+        assert(st.last_portal_url.contains("192.168.1.3:8843/portal/entry"))
+    }
+}
+
+test "dry-run does not mutate state or send credentials" {
+    provide { MockHttpCaptiveSuccess, MockWifiIdle } {
+        let cfg = default_config()
+        cfg.username = "24105157001"
+        cfg.password = "super-secret-pw"
+        let st = default_state()
+        let rot = UsernameRotator.new(99)
+
+        let outcome = run_check_cycle(cfg, mut st, mut rot, true, 1700000000)
+        let .DryRunOk { masked_payload, .. } = outcome else {
+            assert(false)
+            return
+        }
+        assert(masked_payload.contains("***"))
+        assert(!masked_payload.contains("super-secret-pw"))
+        assert(st.last_success == 0)
+    }
+}

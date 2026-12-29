@@ -1,0 +1,245 @@
+// Effect-driven probe, authentication, Wi-Fi recovery, and daemon check engine.
+
+pub enum AuthOutcome {
+    Authenticated { method_name: str, username: str, portal_url: str }
+    DryRun { method_name: str, username: str, endpoint: str, masked_payload: str }
+}
+
+pub enum CheckOutcome {
+    AlreadyOnline
+    LoggedIn { method_name: str, username: str, portal_url: str }
+    DryRunOk { method_name: str, username: str, masked_payload: str }
+    InCooldown { fail_count: u64 }
+    Failed { detail: str }
+}
+
+pub fn probe_network(cfg: Config) -> ProbeOutcome needs { HttpTransport } {
+    let last_url = ""
+    let last_detail = "no check URLs configured"
+    for i in 0..cfg.check_urls.len() {
+        let raw_url = cfg.check_urls[i]
+        last_url = raw_url.clone()
+        let resp = HttpTransport.get(raw_url, cfg.timeout_seconds) catch {
+            TransportError.Failed { msg } => {
+                last_detail = msg
+                continue
+            }
+        }
+        if classify_probe_response(raw_url, resp.status, resp.location, resp.body, cfg.portal_hosts) is .Some(outcome) {
+            return outcome
+        }
+        last_detail = "unexpected HTTP status ${resp.status}"
+    }
+    .Offline { checked_url: last_url, detail: last_detail }
+}
+
+pub fn probe_fresh(cfg: Config, nonce: u64) -> ProbeOutcome needs { HttpTransport } {
+    let fresh_cfg = cfg.clone()
+    let urls: Vec<str> = []
+    for i in 0..cfg.check_urls.len() {
+        urls.push(append_cache_buster(cfg.check_urls[i], nonce))
+    }
+    fresh_cfg.check_urls = urls
+    probe_network(fresh_cfg)
+}
+
+pub fn authenticate_once(
+    cfg: Config,
+    ctx: PortalContext,
+    username: str,
+    dry_run: bool,
+) -> AuthOutcome needs { HttpTransport } fails { AuthError } {
+    validate_portal_context(ctx, cfg.portal_hosts) catch {
+        PortalError.Invalid { msg } => fail .Fatal { msg: msg }
+        PortalError.HostNotAllowed { host } => fail .Fatal { msg: "refusing to send credentials to unlisted host: $host" }
+    }
+
+    let setting_url = ctx.origin.clone()
+    setting_url.push("/portal/getPortalPageSetting")
+    let ctx_json = build_context_json(ctx)
+
+    let setting_resp = HttpTransport.post_json(setting_url, ctx.portal_url, ctx_json, cfg.timeout_seconds, true) catch {
+        TransportError.Failed { msg } => fail .Retryable { msg: "getPortalPageSetting: $msg", refresh_portal: false }
+    }
+    let setting = parse_portal_setting(setting_resp.body)?
+    if setting.error_code != 0 {
+        let refresh = setting.error_code == -41526
+        fail .Retryable {
+            msg: "getPortalPageSetting errorCode ${setting.error_code}: ${setting.msg}",
+            refresh_portal: refresh,
+        }
+    }
+
+    let method = resolve_auth_method(setting.auth_type, setting.hotspot_enabled_types)?
+    let endpoint_url = ctx.origin.clone()
+    endpoint_url.push(method.endpoint())
+
+    if dry_run {
+        let masked = build_auth_payload_json(method, cfg, ctx, username, true)
+        return .DryRun {
+            method_name: method.name(),
+            username: username.clone(),
+            endpoint: endpoint_url,
+            masked_payload: masked,
+        }
+    }
+
+    let payload = build_auth_payload_json(method, cfg, ctx, username, false)
+    let auth_resp = HttpTransport.post_json(endpoint_url, ctx.portal_url, payload, cfg.timeout_seconds, true) catch {
+        TransportError.Failed { msg } => fail .Retryable { msg: "portal auth request failed: $msg", refresh_portal: false }
+    }
+    let parsed = parse_login_response(auth_resp.body)?
+    if parsed.error_code != 0 {
+        let refresh = parsed.error_code == -41526
+        fail .Retryable {
+            msg: "portal rejected login (errorCode ${parsed.error_code}): ${parsed.msg}",
+            refresh_portal: refresh,
+        }
+    }
+
+    .Authenticated {
+        method_name: method.name(),
+        username: username.clone(),
+        portal_url: ctx.portal_url.clone(),
+    }
+}
+
+priv fn try_wifi_recovery(cfg: Config, st: State) -> bool needs { WifiOps } {
+    let .Some(wcfg) = cfg.wifi else {
+        return false
+    }
+    if !wcfg.enabled {
+        return false
+    }
+    for i in 0..wcfg.ssids.len() {
+        if WifiOps.reconnect(wcfg.interface, wcfg.ssids[i]) {
+            return true
+        }
+    }
+    if !st.last_ssid.is_empty() {
+        if WifiOps.reconnect(wcfg.interface, st.last_ssid) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fallback_portal_context(cfg: Config, st: State, iface: str, now_unix: u64) -> Option<PortalContext> needs { WifiOps } {
+    let wifi_st = WifiOps.current_status(iface)
+    if !cfg.portal_url.is_empty() {
+        let parsed = try parse_portal_url(cfg.portal_url, cfg.portal_hosts)
+        if parsed is .Ok(ctx) {
+            return .Some(ctx.with_client_mac(wifi_st.mac, now_unix))
+        }
+    }
+    if !st.last_portal_url.is_empty() {
+        let parsed = try parse_portal_url(st.last_portal_url, cfg.portal_hosts)
+        if parsed is .Ok(ctx) {
+            return .Some(ctx.with_client_mac(wifi_st.mac, now_unix))
+        }
+    }
+    .None
+}
+
+pub fn run_check_cycle(
+    cfg: Config,
+    mut st: State,
+    mut rot: UsernameRotator,
+    dry_run: bool,
+    now_unix: u64,
+) -> CheckOutcome needs { HttpTransport, WifiOps } {
+    if !dry_run && st.is_in_cooldown(now_unix) {
+        return .InCooldown { fail_count: st.fail_count }
+    }
+
+    let iface = if cfg.wifi is .Some(w) { w.interface.clone() } else { "" }
+    let probe = probe_network(cfg)
+
+    if probe is .Offline { .. } {
+        if try_wifi_recovery(cfg, st) {
+            probe = probe_fresh(cfg, now_unix)
+        }
+    }
+
+    let ctx_opt: Option<PortalContext> = match probe {
+        .Online { .. } => {
+            if !dry_run {
+                st = st.clear_failures()
+            }
+            return .AlreadyOnline
+        }
+        .Captive { ctx, .. } => .Some(ctx)
+        .CaptiveUnparseable { .. } => fallback_portal_context(cfg, st, iface, now_unix)
+        .Offline { detail, .. } => {
+            if !dry_run {
+                st = st.record_failure(now_unix, detail)
+            }
+            return .Failed { detail: detail }
+        }
+    }
+
+    let .Some(ctx) = ctx_opt else {
+        let msg = "captive portal detected but no usable entry URL found"
+        if !dry_run {
+            st = st.record_failure(now_unix, msg)
+        }
+        return .Failed { detail: msg }
+    }
+
+    let attempts = if cfg.login_attempts == 0 { 1 } else { cfg.login_attempts }
+    let last_err = ""
+    let active_ctx = ctx
+
+    for attempt in 0..attempts {
+        let username = rot.next(cfg) catch {
+            RotationError.Invalid { msg } => {
+                if !dry_run {
+                    st = st.record_failure(now_unix, msg)
+                }
+                return .Failed { detail: msg }
+            }
+        }
+
+        let res = try authenticate_once(cfg, active_ctx, username, dry_run)
+        match res {
+            .Ok(outcome) => {
+                match outcome {
+                    .Authenticated { method_name, username: u, portal_url } => {
+                        let wifi_st = WifiOps.current_status(iface)
+                        let ssid = if !active_ctx.ssid.is_empty() { active_ctx.ssid.clone() } else { wifi_st.ssid }
+                        st = st.record_success(now_unix, portal_url, ssid)
+                        return .LoggedIn { method_name: method_name, username: u, portal_url: portal_url }
+                    }
+                    .DryRun { method_name, username: u, masked_payload, .. } => {
+                        return .DryRunOk { method_name: method_name, username: u, masked_payload: masked_payload }
+                    }
+                }
+            }
+            .Err(err) => {
+                match err {
+                    .Fatal { msg } => {
+                        if !dry_run {
+                            st = st.record_failure(now_unix, msg)
+                        }
+                        return .Failed { detail: msg }
+                    }
+                    .Retryable { msg, refresh_portal } => {
+                        last_err = msg
+                        if refresh_portal && attempt + 1 < attempts {
+                            st = st.clear_portal_url()
+                            let refreshed = probe_fresh(cfg, now_unix + attempt + 1)
+                            if refreshed is .Captive { ctx: new_ctx, .. } {
+                                active_ctx = new_ctx
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !dry_run {
+        st = st.record_failure(now_unix, last_err)
+    }
+    .Failed { detail: last_err }
+}

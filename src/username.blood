@@ -1,0 +1,231 @@
+// Bounded numeric suffix rotation with shuffled-bag cycle guarantee.
+
+pub const MAX_SUFFIX_DIGITS: u64 = 9
+pub const SUFFIX_BAG_LIMIT: u64 = 10000
+
+pub enum RotationError {
+    Invalid { msg: str }
+}
+
+@derive(Copy)
+pub struct SuffixRange {
+    pub digits: u64
+    pub min: u64
+    pub max: u64
+}
+
+pub struct UsernameRotator {
+    priv bag: Vec<u64> = []
+    priv pos: u64 = 0
+    priv bag_min: u64 = 0
+    priv bag_max: u64 = 0
+    priv last: u64 = 0
+    priv has_last: bool = false
+    priv rng_state: u64 = 0x9e3779b97f4a7c15
+}
+
+pub fn UsernameRotator.new(seed: u64) -> UsernameRotator {
+    let s = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }
+    UsernameRotator { rng_state: s }
+}
+
+pub fn UsernameRotator.from_sys_random() -> UsernameRotator needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => [] }
+    let seed: u64 = 0
+    if bytes.len() >= 8 {
+        for i in 0..8 {
+            seed = (seed << 8) | bytes[i].to_u64()
+        }
+    }
+    UsernameRotator.new(seed)
+}
+
+@overflow(wrap)
+priv fn next_rand_u64(mut r: UsernameRotator) -> u64 {
+    r.rng_state = r.rng_state + 0x9e3779b97f4a7c15
+    let z = r.rng_state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn rand_below(mut r: UsernameRotator, bound: u64) -> u64 {
+    if bound <= 1 {
+        return 0
+    }
+    next_rand_u64(mut r) % bound
+}
+
+pub fn UsernameRotator.reset(mut r: UsernameRotator) {
+    r.bag.clear()
+    r.pos = 0
+    r.bag_min = 0
+    r.bag_max = 0
+    r.last = 0
+    r.has_last = false
+}
+
+pub fn pow10(n: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..n {
+        p = p * 10
+    }
+    p
+}
+
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn has_trailing_digits(s: str, n: u64) -> bool {
+    if n == 0 {
+        return true
+    }
+    if s.len() < n {
+        return false
+    }
+    let start = s.len() - n
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn format_padded_u64(n: u64, width: u64) -> str {
+    let digits = ""
+    std.text.push_u64(mut digits, n)
+    if digits.len() >= width {
+        return digits
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let pad = width - digits.len()
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(digits)
+    out.to_str() catch { std.Malformed { .. } => digits }
+}
+
+pub fn parse_suffix_range(raw: str) -> SuffixRange fails { RotationError } {
+    let s = raw.trim()
+    let dash = s.find("-") catch {
+        NotFound => fail .Invalid { msg: "range '$raw' must look like 001-112" }
+    }
+    let left = s[0..dash].trim()
+    let right = s[(dash + 1)..s.len()].trim()
+    if !is_ascii_digits(left) || !is_ascii_digits(right) {
+        fail .Invalid { msg: "range '$raw' must contain decimal numbers on both sides of '-'" }
+    }
+    let min_v = std.num.parse_u64(left) catch {
+        std.Malformed { .. } => fail .Invalid { msg: "invalid range start '$left'" }
+        std.Overflow { .. } => fail .Invalid { msg: "range start overflow '$left'" }
+    }
+    let max_v = std.num.parse_u64(right) catch {
+        std.Malformed { .. } => fail .Invalid { msg: "invalid range end '$right'" }
+        std.Overflow { .. } => fail .Invalid { msg: "range end overflow '$right'" }
+    }
+    if min_v < 1 {
+        fail .Invalid { msg: "range '$raw' must start at 001 or higher" }
+    }
+    if max_v < min_v {
+        fail .Invalid { msg: "range '$raw' ends before it starts" }
+    }
+    let digits = if right.len() > left.len() { right.len() } else { left.len() }
+    if digits > MAX_SUFFIX_DIGITS {
+        fail .Invalid { msg: "range '$raw' exceeds maximum $MAX_SUFFIX_DIGITS digits" }
+    }
+    SuffixRange { digits: digits, min: min_v, max: max_v }
+}
+
+pub fn UsernameRotator.draw(mut r: UsernameRotator, min_v: u64, max_v: u64) -> u64 {
+    let size = max_v - min_v + 1
+    if size <= 1 {
+        r.last = min_v
+        r.has_last = true
+        return min_v
+    }
+    if size > SUFFIX_BAG_LIMIT {
+        let n = min_v + rand_below(mut r, size)
+        if r.has_last && n == r.last {
+            n = min_v + ((n - min_v + 1) % size)
+        }
+        r.last = n
+        r.has_last = true
+        return n
+    }
+    if r.bag.len() != size || r.bag_min != min_v || r.bag_max != max_v || r.pos >= r.bag.len() {
+        let bag = Vec.with_capacity<u64>(size)
+        for i in 0..size {
+            bag.push(min_v + i)
+        }
+        loop (i: u64 = size - 1) {
+            if i == 0 {
+                break
+            }
+            let j = rand_below(mut r, i + 1)
+            let tmp = bag[i]
+            bag[i] = bag[j]
+            bag[j] = tmp
+            continue(i - 1)
+        }
+        if r.has_last && bag[0] == r.last {
+            let j = 1 + rand_below(mut r, size - 1)
+            let tmp = bag[0]
+            bag[0] = bag[j]
+            bag[j] = tmp
+        }
+        r.bag = bag
+        r.pos = 0
+        r.bag_min = min_v
+        r.bag_max = max_v
+    }
+    let n = r.bag[r.pos]
+    r.pos += 1
+    r.last = n
+    r.has_last = true
+    n
+}
+
+pub fn UsernameRotator.next(mut r: UsernameRotator, cfg: Config) -> str fails { RotationError } {
+    let .Some(rot) = cfg.username_rotation else {
+        return cfg.username.clone()
+    }
+    if !rot.enabled {
+        return cfg.username.clone()
+    }
+    let digits = if rot.digits == 0 { DEFAULT_SUFFIX_DIGITS } else { rot.digits }
+    if digits < 1 || digits > MAX_SUFFIX_DIGITS {
+        fail .Invalid { msg: "username_rotation.digits must be between 1 and $MAX_SUFFIX_DIGITS" }
+    }
+    let base = cfg.username.trim()
+    if base.is_empty() {
+        if !rot.suffix_only {
+            fail .Invalid { msg: "username is empty and username_rotation.suffix_only is not set" }
+        }
+    } else if !has_trailing_digits(base, digits) {
+        fail .Invalid { msg: "username '$base' must end with at least $digits digits" }
+    }
+    if rot.min < 1 || rot.max < rot.min || rot.max > pow10(digits) - 1 {
+        fail .Invalid { msg: "invalid username_rotation range ${rot.min}-${rot.max} for $digits digits" }
+    }
+    let n = r.draw(rot.min, rot.max)
+    let suffix = format_padded_u64(n, digits)
+    if base.is_empty() {
+        return suffix
+    }
+    let prefix = base[0..(base.len() - digits)].clone()
+    prefix.push(suffix)
+    prefix
+}

@@ -1,0 +1,42 @@
+test "resolve_auth_method handles radius, local, hotspot, and rejects voucher/sms" {
+    let m1 = resolve_auth_method(2, []) catch { _ => { assert(false); .None } }
+    assert(m1 == .Radius { auth_type: 2 })
+    assert(m1.endpoint() == "/portal/radius/auth")
+
+    let m2 = resolve_auth_method(11, [3, 8]) catch { _ => { assert(false); .None } }
+    assert(m2 == .Radius { auth_type: 8 })
+
+    let m3 = resolve_auth_method(11, [8, 5]) catch { _ => { assert(false); .None } }
+    assert(m3 == .Local)
+
+    let bad = try resolve_auth_method(3, [])
+    assert(bad.is_err())
+}
+
+test "build_auth_payload_json masks password when requested" {
+    let cfg = default_config()
+    cfg.password = "super-secret"
+    let ctx = PortalContext {
+        portal_url: "https://192.168.1.3:8843/portal/entry?cid=AA&ap=BB",
+        origin: "https://192.168.1.3:8843",
+        host: "192.168.1.3",
+        client_mac: "AA-BB-CC-DD-EE-FF",
+        ap_mac: "11-22-33-44-55-66",
+        gateway_mac: "",
+        ssid: "Campus",
+        radio_id: "1",
+        vid: "",
+        origin_url: "http://example.com",
+    }
+    let masked = build_auth_payload_json(.Radius { auth_type: 2 }, cfg, ctx, "24105157007", true)
+    assert(masked.contains("***"))
+    assert(!masked.contains("super-secret"))
+    assert(masked.contains("24105157007"))
+}
+
+test "parse_portal_setting decodes Omada JSON" {
+    let body = "{\"errorCode\":0,\"msg\":\"Operation succeeded.\",\"result\":{\"authType\":2}}"
+    let s = parse_portal_setting(body) catch { _ => { assert(false); PortalSettingParsed { error_code: -1, msg: "", auth_type: 0, hotspot_enabled_types: [] } } }
+    assert(s.error_code == 0)
+    assert(s.auth_type == 2)
+}

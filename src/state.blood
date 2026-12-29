@@ -1,0 +1,132 @@
+// Persistent daemon bookkeeping, cooldown logic, and adaptive backoff state machine.
+
+pub const FAIL_THRESHOLD: u64 = 5
+pub const COOLDOWN_SECS: u64 = 300
+
+@derive(std.Json, Eq)
+pub struct State {
+    pub fail_count: u64 = 0
+    pub last_attempt: u64 = 0
+    pub last_portal_url: str = ""
+    pub last_ssid: str = ""
+    pub last_success: u64 = 0
+    pub last_error: str = ""
+}
+
+pub fn default_state() -> State {
+    State {}
+}
+
+pub fn State.record_failure(st: State, now_unix: u64, msg: str) -> State {
+    let next = st.clone()
+    next.fail_count += 1
+    next.last_attempt = now_unix
+    next.last_error = msg.clone()
+    next
+}
+
+pub fn State.record_success(st: State, now_unix: u64, portal_url: str, ssid: str) -> State {
+    let next = st.clone()
+    next.fail_count = 0
+    next.last_attempt = now_unix
+    next.last_success = now_unix
+    next.last_error = ""
+    if !portal_url.is_empty() {
+        next.last_portal_url = portal_url.clone()
+    }
+    if !ssid.is_empty() {
+        next.last_ssid = ssid.clone()
+    }
+    next
+}
+
+pub fn State.clear_portal_url(st: State) -> State {
+    let next = st.clone()
+    next.last_portal_url = ""
+    next
+}
+
+pub fn State.clear_failures(st: State) -> State {
+    let next = st.clone()
+    next.fail_count = 0
+    next
+}
+
+pub fn State.is_in_cooldown(st: State, now_unix: u64) -> bool {
+    if st.fail_count < FAIL_THRESHOLD {
+        return false
+    }
+    if now_unix <= st.last_attempt {
+        return true
+    }
+    (now_unix - st.last_attempt) < COOLDOWN_SECS
+}
+
+// Pure adaptive backoff scheduler.
+@derive(Copy)
+pub struct BackoffSchedule {
+    pub online_interval_secs: u64
+    pub retry_min_secs: u64
+    pub retry_max_secs: u64
+    pub current_delay_secs: u64
+    pub consecutive_failures: u64
+}
+
+pub fn BackoffSchedule.from_config(cfg: Config) -> BackoffSchedule {
+    BackoffSchedule {
+        online_interval_secs: cfg.interval_seconds,
+        retry_min_secs: cfg.retry_min_seconds,
+        retry_max_secs: cfg.retry_max_seconds,
+        current_delay_secs: cfg.interval_seconds,
+        consecutive_failures: 0,
+    }
+}
+
+pub fn BackoffSchedule.on_online(mut b: BackoffSchedule) -> u64 {
+    b.consecutive_failures = 0
+    b.current_delay_secs = b.online_interval_secs
+    b.current_delay_secs
+}
+
+pub fn BackoffSchedule.on_failure(mut b: BackoffSchedule) -> u64 {
+    if b.consecutive_failures == 0 {
+        b.current_delay_secs = b.retry_min_secs
+    } else {
+        let doubled = b.current_delay_secs * 2
+        b.current_delay_secs = if doubled > b.retry_max_secs { b.retry_max_secs } else { doubled }
+    }
+    b.consecutive_failures += 1
+    b.current_delay_secs
+}
+
+pub fn BackoffSchedule.on_network_change(mut b: BackoffSchedule) {
+    b.consecutive_failures = 0
+    b.current_delay_secs = b.retry_min_secs
+}
+
+pub fn state_path_for(config_path: str) -> str {
+    let dir = std.path.parent(config_path) catch { NotFound => "." }
+    std.path.join(dir, "state.json")
+}
+
+pub fn load_state_file(path: str) -> State needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return default_state()
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return default_state()
+        std.Malformed { .. } => return default_state()
+    }
+    std.json.decode<State>(raw) catch {
+        std.json.Bad { .. } => default_state()
+    }
+}
+
+pub fn save_state_file(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) catch { NotFound => "." }
+    std.sys.Fs.make_dir_all(dir)?
+    let raw = std.json.encode(st)
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+    std.sys.write_text(path, pretty)?
+}

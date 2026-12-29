@@ -1,0 +1,36 @@
+test "parse_suffix_range parses padded and unpadded ranges" {
+    let r1 = parse_suffix_range("001-112") catch { _ => { assert(false); SuffixRange { digits: 0, min: 0, max: 0 } } }
+    assert(r1.digits == 3)
+    assert(r1.min == 1)
+    assert(r1.max == 112)
+
+    let r2 = parse_suffix_range("1-99") catch { _ => { assert(false); SuffixRange { digits: 0, min: 0, max: 0 } } }
+    assert(r2.digits == 2)
+    assert(r2.min == 1)
+    assert(r2.max == 99)
+}
+
+test "rotator visits every value once per cycle and never repeats across boundary" {
+    let rot = UsernameRotator.new(42)
+    let seen = Set.new<u64>()
+    let last_of_cycle: u64 = 0
+    for _ in 0..5 {
+        let v = rot.draw(1, 5)
+        assert(v >= 1 && v <= 5)
+        assert(!seen.contains(v))
+        seen.insert(v)
+        last_of_cycle = v
+    }
+    assert(seen.len() == 5)
+    let first_of_next = rot.draw(1, 5)
+    assert(first_of_next != last_of_cycle)
+}
+
+test "rotator formats prefixed username" {
+    let cfg = default_config()
+    cfg.username = "24105157001"
+    cfg.username_rotation = .Some(UsernameRotation { enabled: true, digits: 3, min: 7, max: 7, suffix_only: false })
+    let rot = UsernameRotator.new(1)
+    let u = rot.next(cfg) catch { _ => { assert(false); "" } }
+    assert(u == "24105157007")
+}

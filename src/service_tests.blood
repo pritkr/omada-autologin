@@ -1,0 +1,13 @@
+test "render_launchd_plist includes label, binary, and config" {
+    let plist = render_launchd_plist("/usr/local/bin/omada-autologin", "/Users/me/.config/omada-autologin/config.json", "/tmp/omada.log")
+    assert(plist.contains(LAUNCHD_LABEL))
+    assert(plist.contains("/usr/local/bin/omada-autologin"))
+    assert(plist.contains("/Users/me/.config/omada-autologin/config.json"))
+    assert(plist.contains("<key>KeepAlive</key>"))
+}
+
+test "render_systemd_unit includes ExecStart and Restart=always" {
+    let unit = render_systemd_unit("/home/me/.local/bin/omada-autologin", "/home/me/.config/omada-autologin/config.json")
+    assert(unit.contains("ExecStart=\"/home/me/.local/bin/omada-autologin\" run --config \"/home/me/.config/omada-autologin/config.json\""))
+    assert(unit.contains("Restart=always"))
+}

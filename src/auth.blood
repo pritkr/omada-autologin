@@ -1,0 +1,192 @@
+// Omada portal authentication method resolution, payload construction, and response parsing.
+
+@derive(Copy, Eq)
+pub enum AuthMethod {
+    Radius { auth_type: u64 }
+    Local
+    Simple
+    None
+}
+
+pub enum AuthError {
+    Retryable { msg: str, refresh_portal: bool }
+    Fatal { msg: str }
+}
+
+pub struct PortalSettingParsed {
+    pub error_code: i64
+    pub msg: str
+    pub auth_type: u64
+    pub hotspot_enabled_types: Vec<u64>
+}
+
+pub struct LoginResponseParsed {
+    pub error_code: i64
+    pub msg: str
+}
+
+pub fn AuthMethod.name(m: AuthMethod) -> str {
+    match m {
+        .Radius { .. } => "radius"
+        .Local => "local"
+        .Simple => "simple"
+        .None => "none"
+    }
+}
+
+pub fn AuthMethod.auth_type_code(m: AuthMethod) -> u64 {
+    match m {
+        .Radius { auth_type } => auth_type
+        .Local => 5
+        .Simple => 1
+        .None => 0
+    }
+}
+
+pub fn AuthMethod.endpoint(m: AuthMethod) -> str {
+    match m {
+        .Radius { .. } => "/portal/radius/auth"
+        .Local => "/portal/auth"
+        .Simple => "/portal/auth"
+        .None => "/portal/auth"
+    }
+}
+
+pub fn AuthMethod.uses_username(m: AuthMethod) -> bool {
+    match m {
+        .Radius { .. } => true
+        .Local => true
+        .Simple => false
+        .None => false
+    }
+}
+
+pub fn resolve_auth_method(auth_type: u64, hotspot_types: Vec<u64>) -> AuthMethod fails { AuthError } {
+    if auth_type == 2 || auth_type == 8 {
+        return .Radius { auth_type: auth_type }
+    }
+    if auth_type == 5 {
+        return .Local
+    }
+    if auth_type == 1 {
+        return .Simple
+    }
+    if auth_type == 0 {
+        return .None
+    }
+    if auth_type == 11 {
+        // Hotspot mode can advertise several methods; prefer local (5) then radius (8).
+        for i in 0..hotspot_types.len() {
+            if hotspot_types[i] == 5 {
+                return .Local
+            }
+        }
+        for i in 0..hotspot_types.len() {
+            if hotspot_types[i] == 8 {
+                return .Radius { auth_type: 8 }
+            }
+        }
+        for i in 0..hotspot_types.len() {
+            if hotspot_types[i] == 3 {
+                fail .Fatal { msg: "portal requires voucher authentication; this tool only handles username/password" }
+            }
+            if hotspot_types[i] == 6 {
+                fail .Fatal { msg: "portal requires SMS authentication; this tool only handles username/password" }
+            }
+        }
+        fail .Fatal { msg: "unsupported Hotspot methods" }
+    }
+    if auth_type == 3 {
+        fail .Fatal { msg: "portal requires voucher authentication; this tool only handles username/password" }
+    }
+    if auth_type == 6 {
+        fail .Fatal { msg: "portal requires SMS authentication; this tool only handles username/password" }
+    }
+    fail .Fatal { msg: "unsupported authType $auth_type" }
+}
+
+pub fn build_auth_payload_json(
+    method: AuthMethod,
+    cfg: Config,
+    ctx: PortalContext,
+    username: str,
+    mask_password: bool,
+) -> str {
+    let pw = if mask_password { "***" } else { cfg.password }
+    let b = std.bytes.Bytes.with_capacity(320)
+    b.push_byte('{')
+    let first = true
+    write_context_json_fields(mut b, mut first, ctx)
+    push_json_kv_u64(mut b, mut first, "authType", method.auth_type_code())
+    match method {
+        .Radius { .. } => {
+            push_json_kv_str(mut b, mut first, "username", username)
+            push_json_kv_str(mut b, mut first, "password", pw)
+        }
+        .Local => {
+            push_json_kv_str(mut b, mut first, "localuser", username)
+            push_json_kv_str(mut b, mut first, "localuserPsw", pw)
+        }
+        .Simple => {
+            push_json_kv_str(mut b, mut first, "simplePassword", pw)
+        }
+        .None => {}
+    }
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+@derive(std.Json)
+priv struct RawHotspot {
+    pub enabledTypes: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct RawSettingResult {
+    pub authType: u64 = 0
+    pub hotspot: Option<RawHotspot> = .None
+}
+
+@derive(std.Json)
+priv struct RawPortalSetting {
+    pub errorCode: Option<i64> = .None
+    pub msg: str = ""
+    pub result: Option<RawSettingResult> = .None
+}
+
+@derive(std.Json)
+priv struct RawLoginResponse {
+    pub errorCode: Option<i64> = .None
+    pub msg: str = ""
+}
+
+pub fn parse_portal_setting(body: str) -> PortalSettingParsed fails { AuthError } {
+    let parsed = std.json.decode<RawPortalSetting>(body) catch {
+        std.json.Bad { .. } => fail .Retryable { msg: "getPortalPageSetting returned invalid JSON", refresh_portal: false }
+    }
+    let code = parsed.errorCode ?? 0
+    let auth_type: u64 = 0
+    let hotspot_types: Vec<u64> = []
+    if parsed.result is .Some(res) {
+        auth_type = res.authType
+        if res.hotspot is .Some(hs) {
+            hotspot_types = hs.enabledTypes
+        }
+    }
+    PortalSettingParsed {
+        error_code: code,
+        msg: parsed.msg,
+        auth_type: auth_type,
+        hotspot_enabled_types: hotspot_types,
+    }
+}
+
+pub fn parse_login_response(body: str) -> LoginResponseParsed fails { AuthError } {
+    let parsed = std.json.decode<RawLoginResponse>(body) catch {
+        std.json.Bad { .. } => fail .Retryable { msg: "portal auth returned invalid JSON", refresh_portal: false }
+    }
+    LoginResponseParsed {
+        error_code: parsed.errorCode ?? 0,
+        msg: parsed.msg,
+    }
+}

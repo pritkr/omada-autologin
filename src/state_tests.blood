@@ -1,0 +1,27 @@
+test "state cooldown triggers after threshold and clears on network change" {
+    let st = default_state()
+    for i in 0..4 {
+        st = st.record_failure(1000 + i, "rejected")
+        assert(!st.is_in_cooldown(1010))
+    }
+    st = st.record_failure(1005, "rejected")
+    assert(st.fail_count == 5)
+    assert(st.is_in_cooldown(1100))
+    assert(!st.is_in_cooldown(1400))
+
+    let cleared = st.clear_failures()
+    assert(!cleared.is_in_cooldown(1100))
+}
+
+test "backoff schedule doubles from 5 to 60 and resets on online" {
+    let cfg = default_config()
+    let sched = BackoffSchedule.from_config(cfg)
+    assert(sched.on_failure() == 5)
+    assert(sched.on_failure() == 10)
+    assert(sched.on_failure() == 20)
+    assert(sched.on_failure() == 40)
+    assert(sched.on_failure() == 60)
+    assert(sched.on_failure() == 60)
+    assert(sched.on_online() == 60)
+    assert(sched.on_failure() == 5)
+}

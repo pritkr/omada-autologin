@@ -1,0 +1,25 @@
+test "config defaults and normalization" {
+    let c = default_config()
+    assert(c.interval_seconds == 60)
+    assert(c.portal_hosts.len() == 1)
+    assert(c.portal_hosts[0] == "192.168.1.3")
+    assert(c.check_urls.len() == 3)
+}
+
+test "host_allowed matches host or host:port case-insensitively" {
+    let allowed: Vec<str> = ["192.168.1.3", "portal.example.edu:8843"]
+    assert(host_allowed("192.168.1.3", "192.168.1.3:8843", allowed))
+    assert(host_allowed("PORTAL.EXAMPLE.EDU", "PORTAL.EXAMPLE.EDU:8843", allowed))
+    assert(!host_allowed("evil.com", "evil.com:8843", allowed))
+}
+
+test "config json roundtrip" {
+    let c = default_config()
+    c.username = "24105157001"
+    c.password = "secret"
+    let json = encode_config_pretty(c)
+    let decoded = decode_config(json) catch { _ => { assert(false); default_config() } }
+    assert(decoded.username == "24105157001")
+    assert(decoded.password == "secret")
+    assert(decoded.interval_seconds == 60)
+}

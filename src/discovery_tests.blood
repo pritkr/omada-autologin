@@ -1,0 +1,20 @@
+test "response_is_online is conservative for known probe URLs" {
+    assert(response_is_online("http://connectivitycheck.gstatic.com/generate_204", 204, ""))
+    assert(!response_is_online("http://connectivitycheck.gstatic.com/generate_204", 200, "<html>login</html>"))
+    assert(response_is_online("http://captive.apple.com/hotspot-detect.html", 200, "<HTML><HEAD><TITLE>Success</TITLE></HEAD></HTML>"))
+    assert(!response_is_online("http://captive.apple.com/hotspot-detect.html", 200, "<html>Omada Portal</html>"))
+    assert(response_is_online("http://example.com/", 200, "<h1>Example Domain</h1>"))
+}
+
+test "extract_portal_url handles JS redirect and escaped slashes" {
+    let html = "<script>window.location = 'https:\\/\\/192.168.1.3:8843\\/portal\\/entry?cid=AA-BB&amp;ap=11-22';</script>"
+    let found = extract_portal_url(html, "http://example.com/")
+    assert(found == "https://192.168.1.3:8843/portal/entry?cid=AA-BB&ap=11-22")
+}
+
+test "classify_probe_response detects captive redirect" {
+    let allowed: Vec<str> = ["192.168.1.3"]
+    let loc = "https://192.168.1.3:8843/portal/entry?cid=AA-BB-CC-DD-EE-FF&ap=11-22-33-44-55-66"
+    let out = classify_probe_response("http://example.com/", 302, loc, "", allowed)
+    assert(out is .Some(.Captive { .. }))
+}

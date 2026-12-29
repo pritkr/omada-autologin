@@ -1,0 +1,152 @@
+// Cross-platform effect-typed Wi-Fi inspection and recovery service (macOS, Linux, Windows).
+
+pub struct WifiStatus {
+    pub iface: str
+    pub ssid: str
+    pub mac: str
+    pub connected: bool
+}
+
+pub service WifiOps {
+    fn current_status(iface: str) -> WifiStatus
+    fn reconnect(iface: str, ssid: str) -> bool
+    fn network_fingerprint(iface: str) -> str
+}
+
+priv fn run_cmd_stdout(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    out.stdout.trim()
+}
+
+priv fn extract_mac_from_ifconfig(text: str) -> str {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("ether ") {
+            let rest = line[6..line.len()].trim()
+            let sp = rest.find(" ") catch { NotFound => rest.len() }
+            return normalize_mac(rest[0..sp].clone())
+        }
+    }
+    ""
+}
+
+priv fn parse_windows_netsh_field(text: str, prefix: str) -> str {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(prefix) {
+            let colon = line.find(":") catch { NotFound => continue }
+            return line[(colon + 1)..line.len()].trim()
+        }
+    }
+    ""
+}
+
+pub layer WifiOps.Live: WifiOps needs { std.sys.Process } {
+    fn current_status(iface: str) -> WifiStatus {
+        match std.os.target() {
+            .MacOs => {
+                let dev = if iface.trim().is_empty() { "en0" } else { iface.trim() }
+                let ns_out = run_cmd_stdout("networksetup", ["-getairportnetwork", dev.clone()])
+                if ns_out.contains("Current Wi-Fi Network:") {
+                    let idx = ns_out.find(":") catch { NotFound => 0 }
+                    let ssid = ns_out[(idx + 1)..ns_out.len()].trim()
+                    let ifcfg = run_cmd_stdout("ifconfig", [dev.clone()])
+                    let mac = extract_mac_from_ifconfig(ifcfg)
+                    return WifiStatus { iface: dev, ssid: ssid, mac: mac, connected: !ssid.is_empty() }
+                }
+                WifiStatus { iface: dev, ssid: "", mac: "", connected: false }
+            }
+            .Linux => {
+                let nm_out = run_cmd_stdout("nmcli", ["-t", "-f", "ACTIVE,SSID,DEVICE", "dev", "wifi"])
+                let lines = nm_out.lines()
+                for i in 0..lines.len() {
+                    let line = lines[i].trim()
+                    if line.starts_with("yes:") {
+                        let parts = line.split(":")
+                        if parts.len() >= 3 {
+                            return WifiStatus {
+                                iface: parts[2].clone(),
+                                ssid: parts[1].clone(),
+                                mac: "",
+                                connected: !parts[1].is_empty(),
+                            }
+                        }
+                    }
+                }
+                let dev = if iface.trim().is_empty() { "wlan0" } else { iface.trim() }
+                WifiStatus { iface: dev, ssid: "", mac: "", connected: false }
+            }
+            .Windows => {
+                let out = run_cmd_stdout("netsh", ["wlan", "show", "interfaces"])
+                let ssid = parse_windows_netsh_field(out, "SSID")
+                let mac = normalize_mac(parse_windows_netsh_field(out, "Physical address"))
+                let dev = if iface.trim().is_empty() { "Wi-Fi" } else { iface.trim() }
+                WifiStatus { iface: dev, ssid: ssid, mac: mac, connected: !ssid.is_empty() }
+            }
+            .Wasm => WifiStatus { iface: "", ssid: "", mac: "", connected: false }
+        }
+    }
+
+    fn reconnect(iface: str, ssid: str) -> bool {
+        if ssid.trim().is_empty() {
+            return false
+        }
+        match std.os.target() {
+            .MacOs => {
+                let dev = if iface.trim().is_empty() { "en0" } else { iface.trim() }
+                let cmd = std.sys.command("networksetup")
+                std.sys.arg(mut cmd, "-setairportnetwork")
+                std.sys.arg(mut cmd, dev)
+                std.sys.arg(mut cmd, ssid)
+                let res = try std.sys.Process.run_status(cmd)
+                if res is .Ok(out) {
+                    return !out.stderr.contains("Error") && !out.stdout.contains("Error")
+                }
+                false
+            }
+            .Linux => {
+                let cmd = std.sys.command("nmcli")
+                std.sys.arg(mut cmd, "connection")
+                std.sys.arg(mut cmd, "up")
+                std.sys.arg(mut cmd, "id")
+                std.sys.arg(mut cmd, ssid)
+                let res = try std.sys.Process.run_status(cmd)
+                res is .Ok(_)
+            }
+            .Windows => {
+                let name_arg = "name="
+                name_arg.push(ssid)
+                let cmd = std.sys.command("netsh")
+                std.sys.arg(mut cmd, "wlan")
+                std.sys.arg(mut cmd, "connect")
+                std.sys.arg(mut cmd, name_arg)
+                let res = try std.sys.Process.run_status(cmd)
+                res is .Ok(_)
+            }
+            .Wasm => false
+        }
+    }
+
+    fn network_fingerprint(iface: str) -> str {
+        match std.os.target() {
+            .MacOs => {
+                let dev = if iface.trim().is_empty() { "en0" } else { iface.trim() }
+                run_cmd_stdout("ifconfig", [dev])
+            }
+            .Linux => {
+                let dev = if iface.trim().is_empty() { "wlan0" } else { iface.trim() }
+                run_cmd_stdout("ip", ["addr", "show", "dev", dev])
+            }
+            .Windows => run_cmd_stdout("netsh", ["wlan", "show", "interfaces"])
+            .Wasm => ""
+        }
+    }
+}

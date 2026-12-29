@@ -1,0 +1,256 @@
+// Omada portal URL parsing, validation, MAC normalization, and JSON context building.
+
+@derive(Eq)
+pub struct PortalContext {
+    pub portal_url: str
+    pub origin: str
+    pub host: str
+    pub client_mac: str
+    pub ap_mac: str
+    pub gateway_mac: str
+    pub ssid: str
+    pub radio_id: str
+    pub vid: str
+    pub origin_url: str
+}
+
+pub enum PortalError {
+    Invalid { msg: str }
+    HostNotAllowed { host: str }
+}
+
+pub fn normalize_mac(raw: str) -> str {
+    let s = raw.trim().replace(":", "-")
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'f' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s }
+}
+
+pub fn is_placeholder_mac(mac: str) -> bool {
+    let n = normalize_mac(mac)
+    n.is_empty() || n == "00-00-00-00-00-00" || n == "02-00-00-00-00-00"
+}
+
+pub fn host_with_port(u: std.url.Url) -> str {
+    if u.port is .Some(p) {
+        let out = u.host.clone()
+        out.push(":")
+        std.text.push_u64(mut out, p.to_u64())
+        out
+    } else {
+        u.host.clone()
+    }
+}
+
+priv fn first_query_param(query: str, keys: Vec<str>) -> str {
+    for i in 0..keys.len() {
+        let res: Option<str> = try std.url.query_param(query, keys[i])
+        if res is .Some(v) {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    ""
+}
+
+priv fn numeric_only(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if is_ascii_digits(trimmed) {
+        trimmed
+    } else {
+        ""
+    }
+}
+
+pub fn validate_portal_context(ctx: PortalContext, allowed_hosts: Vec<str>) fails { PortalError } {
+    let u = std.url.parse(ctx.portal_url) catch {
+        std.Malformed { .. } => fail .Invalid { msg: "invalid portal URL" }
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        fail .Invalid { msg: "portal URL scheme must be http or https" }
+    }
+    let hp = host_with_port(u)
+    if !host_allowed(u.host, hp, allowed_hosts) {
+        fail .HostNotAllowed { host: hp }
+    }
+    if ctx.client_mac.trim().is_empty() {
+        fail .Invalid { msg: "portal URL has no client MAC (cid)" }
+    }
+    if ctx.ap_mac.trim().is_empty() && ctx.gateway_mac.trim().is_empty() {
+        fail .Invalid { msg: "portal URL has neither an AP MAC (ap) nor a gateway MAC" }
+    }
+}
+
+pub fn parse_portal_url(raw_in: str, allowed_hosts: Vec<str>) -> PortalContext fails { PortalError } {
+    let raw = raw_in.trim()
+        .replace("\\/", "/")
+        .replace("&amp;", "&")
+        .replace("\\u0026", "&")
+
+    let u = std.url.parse(raw) catch {
+        std.Malformed { .. } => fail .Invalid { msg: "parse portal URL failed" }
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        fail .Invalid { msg: "portal URL scheme is not http(s)" }
+    }
+    if !u.path.contains("/portal/") {
+        fail .Invalid { msg: "URL path does not contain /portal/" }
+    }
+    let hp = host_with_port(u)
+    if !host_allowed(u.host, hp, allowed_hosts) {
+        fail .HostNotAllowed { host: hp }
+    }
+
+    let q = u.query ?? ""
+    let origin_url = first_query_param(q, ["u", "originUrl", "origin_url"])
+    if !origin_url.is_empty() && !origin_url.starts_with("http://") && !origin_url.starts_with("https://") {
+        let prefixed = "http://"
+        prefixed.push(origin_url)
+        origin_url = prefixed
+    }
+
+    let ctx = PortalContext {
+        portal_url: raw,
+        origin: u.origin(),
+        host: u.host.clone(),
+        client_mac: first_query_param(q, ["cid", "clientMac", "client_mac"]),
+        ap_mac: first_query_param(q, ["ap", "apMac", "ap_mac"]),
+        gateway_mac: first_query_param(q, ["gateway", "gatewayMac", "gateway_mac"]),
+        ssid: first_query_param(q, ["ssid", "ssidName", "ssid_name"]),
+        radio_id: numeric_only(first_query_param(q, ["rid", "radioId", "radio_id"])),
+        vid: numeric_only(first_query_param(q, ["vid"])),
+        origin_url: origin_url,
+    }
+    validate_portal_context(ctx, allowed_hosts)?
+    ctx
+}
+
+pub fn PortalContext.with_client_mac(ctx: PortalContext, mac: str, now_unix: u64) -> PortalContext {
+    let cp = ctx.clone()
+    if !mac.is_empty() && !is_placeholder_mac(mac) {
+        cp.client_mac = normalize_mac(mac)
+    }
+    let u = std.url.parse(cp.portal_url) catch { std.Malformed { .. } => return cp }
+    let q = u.query ?? ""
+    let parts = q.split("&")
+    let rebuilt = std.bytes.Bytes.with_capacity(q.len() + 32)
+    let saw_cid = false
+    let saw_t = false
+    let first = true
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() {
+            continue
+        }
+        let eq = part.find("=") catch { NotFound => part.len() }
+        let key = part[0..eq]
+        if !first {
+            rebuilt.push_byte('&')
+        }
+        first = false
+        if (key == "cid" || key == "clientMac" || key == "client_mac") && !mac.is_empty() && !is_placeholder_mac(mac) {
+            rebuilt.push_str(key)
+            rebuilt.push_byte('=')
+            let enc = ""
+            std.url.encode_component(mut enc, cp.client_mac)
+            rebuilt.push_str(enc)
+            saw_cid = true
+        } else if key == "t" {
+            rebuilt.push_str("t=")
+            rebuilt.push_u64(now_unix)
+            saw_t = true
+        } else {
+            rebuilt.push_str(part)
+        }
+    }
+    if !saw_cid && !mac.is_empty() && !is_placeholder_mac(mac) {
+        if !first {
+            rebuilt.push_byte('&')
+        }
+        first = false
+        rebuilt.push_str("cid=")
+        let enc = ""
+        std.url.encode_component(mut enc, cp.client_mac)
+        rebuilt.push_str(enc)
+    }
+    if !saw_t {
+        if !first {
+            rebuilt.push_byte('&')
+        }
+        rebuilt.push_str("t=")
+        rebuilt.push_u64(now_unix)
+    }
+    let q_str = rebuilt.to_str() catch { std.Malformed { .. } => q }
+    let new_url = cp.origin.clone()
+    new_url.push(u.path)
+    new_url.push("?")
+    new_url.push(q_str)
+    cp.portal_url = new_url
+    cp
+}
+
+pub fn push_json_kv_str(mut b: std.bytes.Bytes, mut first: bool, key: str, val: str) {
+    if val.is_empty() {
+        return
+    }
+    if !first {
+        b.push_byte(',')
+    }
+    first = false
+    std.json.push_str_with(mut b, key, std.json.PutStrOptions {})
+    b.push_byte(':')
+    std.json.push_str_with(mut b, val, std.json.PutStrOptions {})
+}
+
+pub fn push_json_kv_u64(mut b: std.bytes.Bytes, mut first: bool, key: str, val: u64) {
+    if !first {
+        b.push_byte(',')
+    }
+    first = false
+    std.json.push_str_with(mut b, key, std.json.PutStrOptions {})
+    b.push_byte(':')
+    b.push_u64(val)
+}
+
+pub fn write_context_json_fields(mut b: std.bytes.Bytes, mut first: bool, ctx: PortalContext) {
+    push_json_kv_str(mut b, mut first, "clientMac", ctx.client_mac)
+    push_json_kv_str(mut b, mut first, "apMac", ctx.ap_mac)
+    push_json_kv_str(mut b, mut first, "gatewayMac", ctx.gateway_mac)
+    push_json_kv_str(mut b, mut first, "ssidName", ctx.ssid)
+    push_json_kv_str(mut b, mut first, "originUrl", ctx.origin_url)
+    if !ctx.radio_id.is_empty() {
+        let n = std.num.parse_u64(ctx.radio_id) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        push_json_kv_u64(mut b, mut first, "radioId", n)
+    }
+    if !ctx.vid.is_empty() {
+        let n = std.num.parse_u64(ctx.vid) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        push_json_kv_u64(mut b, mut first, "vid", n)
+    }
+}
+
+pub fn build_context_json(ctx: PortalContext) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_byte('{')
+    let first = true
+    write_context_json_fields(mut b, mut first, ctx)
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}

@@ -1,0 +1,153 @@
+// Cross-platform background service management: macOS launchd, Linux systemd --user, Windows Task Scheduler.
+
+pub const LAUNCHD_LABEL: str = "io.github.pritkr.omada-autologin"
+pub const WINDOWS_TASK_NAME: str = "OmadaAutoLogin"
+
+priv fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+}
+
+priv fn systemd_escape(s: str) -> str {
+    s.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("%", "%%")
+        .replace("$", "$$")
+}
+
+pub fn render_launchd_plist(bin_path: str, config_path: str, log_path: str) -> str {
+    let safe_bin = xml_escape(bin_path)
+    let safe_cfg = xml_escape(config_path)
+    let safe_log = xml_escape(log_path)
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    b.push_str("<plist version=\"1.0\">\n<dict>\n")
+    b.push_str("  <key>Label</key>\n  <string>")
+    b.push_str(LAUNCHD_LABEL)
+    b.push_str("</string>\n")
+    b.push_str("  <key>ProgramArguments</key>\n  <array>\n")
+    b.push_str("    <string>")
+    b.push_str(safe_bin)
+    b.push_str("</string>\n")
+    b.push_str("    <string>run</string>\n")
+    b.push_str("    <string>--config</string>\n")
+    b.push_str("    <string>")
+    b.push_str(safe_cfg)
+    b.push_str("</string>\n")
+    b.push_str("  </array>\n")
+    b.push_str("  <key>RunAtLoad</key>\n  <true/>\n")
+    b.push_str("  <key>KeepAlive</key>\n  <true/>\n")
+    b.push_str("  <key>StandardOutPath</key>\n  <string>")
+    b.push_str(safe_log)
+    b.push_str("</string>\n")
+    b.push_str("  <key>StandardErrorPath</key>\n  <string>")
+    b.push_str(safe_log)
+    b.push_str("</string>\n")
+    b.push_str("</dict>\n</plist>\n")
+    b.to_str() catch { std.Malformed { .. } => "invalid-utf8" }
+}
+
+pub fn render_systemd_unit(bin_path: str, config_path: str) -> str {
+    let safe_bin = systemd_escape(bin_path)
+    let safe_cfg = systemd_escape(config_path)
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("[Unit]\nDescription=Omada Captive Portal Auto-Login\nAfter=network-online.target\n\n")
+    b.push_str("[Service]\nType=simple\nExecStart=\"")
+    b.push_str(safe_bin)
+    b.push_str("\" run --config \"")
+    b.push_str(safe_cfg)
+    b.push_str("\"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n")
+    b.to_str() catch { std.Malformed { .. } => "invalid-utf8" }
+}
+
+pub fn launchd_plist_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(std.path.join(home, "Library"), "LaunchAgents"), "$LAUNCHD_LABEL.plist")
+}
+
+pub fn systemd_unit_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(std.path.join(std.path.join(home, ".config"), "systemd"), "user"), "omada-autologin.service")
+}
+
+priv fn run_best_effort(program: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let res = try std.sys.Process.run_status(cmd)
+    if res is .Err(_) {}
+}
+
+pub fn install_service(config_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError } {
+    let bin_path = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => fail .Io { msg: "could not determine current binary path" }
+    }
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = launchd_plist_path()
+            let parent = std.path.parent(plist_path) catch { NotFound => "." }
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail .Io { msg: "failed to create LaunchAgents directory" }
+            }
+            let cfg_dir = std.path.parent(config_path) catch { NotFound => "." }
+            let log_path = std.path.join(cfg_dir, "omada-autologin.log")
+            let plist = render_launchd_plist(bin_path, config_path, log_path)
+            std.sys.write_text(plist_path, plist) catch {
+                std.sys.IoError { .. } => fail .Io { msg: "failed to write LaunchAgent plist" }
+            }
+            run_best_effort("launchctl", ["unload", plist_path.clone()])
+            run_best_effort("launchctl", ["load", "-w", plist_path.clone()])
+            plist_path
+        }
+        .Linux => {
+            let unit_path = systemd_unit_path()
+            let parent = std.path.parent(unit_path) catch { NotFound => "." }
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail .Io { msg: "failed to create systemd user directory" }
+            }
+            let unit = render_systemd_unit(bin_path, config_path)
+            std.sys.write_text(unit_path, unit) catch {
+                std.sys.IoError { .. } => fail .Io { msg: "failed to write systemd unit" }
+            }
+            run_best_effort("systemctl", ["--user", "daemon-reload"])
+            run_best_effort("systemctl", ["--user", "enable", "--now", "omada-autologin.service"])
+            unit_path
+        }
+        .Windows => {
+            let tr = "\"$bin_path\" run --config \"$config_path\""
+            run_best_effort("schtasks", ["/Create", "/F", "/SC", "ONLOGON", "/TN", WINDOWS_TASK_NAME, "/TR", tr])
+            WINDOWS_TASK_NAME
+        }
+        .Wasm => fail .Invalid { msg: "background service not supported on wasm" }
+    }
+}
+
+pub fn uninstall_service() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = launchd_plist_path()
+            let exists = std.sys.Fs.exists(plist_path) catch { std.sys.IoError { .. } => false }
+            if !exists { return false }
+            run_best_effort("launchctl", ["unload", plist_path.clone()])
+            let rm = try std.sys.Fs.remove(plist_path)
+            rm is .Ok(_)
+        }
+        .Linux => {
+            let unit_path = systemd_unit_path()
+            let exists = std.sys.Fs.exists(unit_path) catch { std.sys.IoError { .. } => false }
+            if !exists { return false }
+            run_best_effort("systemctl", ["--user", "disable", "--now", "omada-autologin.service"])
+            let rm = try std.sys.Fs.remove(unit_path)
+            run_best_effort("systemctl", ["--user", "daemon-reload"])
+            rm is .Ok(_)
+        }
+        .Windows => {
+            run_best_effort("schtasks", ["/Delete", "/F", "/TN", WINDOWS_TASK_NAME])
+            true
+        }
+        .Wasm => false
+    }
+}

@@ -1,0 +1,202 @@
+// Pure captive-portal discovery: URL extraction, response classification, cache busting.
+
+pub enum ProbeOutcome {
+    Online { checked_url: str, status: u16 }
+    Captive { ctx: PortalContext, checked_url: str, status: u16, found_url: str }
+    CaptiveUnparseable { checked_url: str, status: u16, detail: str }
+    Offline { checked_url: str, detail: str }
+}
+
+pub fn has_portal_markers(body: str) -> bool {
+    let s = to_lower_ascii(body)
+    s.contains("/portal/")
+        || s.contains("getportalpagesetting")
+        || s.contains("omada")
+        || s.contains("tp-link")
+        || s.contains("captive portal")
+        || s.contains("login required")
+}
+
+pub fn response_is_online(raw_url: str, status: u16, body: str) -> bool {
+    if status == 204 {
+        return true
+    }
+    if status < 200 || status >= 300 {
+        return false
+    }
+    let text = to_lower_ascii(body)
+    let u = to_lower_ascii(raw_url)
+    if u.contains("example.com") {
+        return text.contains("example domain")
+    }
+    if u.contains("captive.apple.com") {
+        return text.contains("<title>success</title>")
+    }
+    if u.contains("generate_204") {
+        return status == 204
+    }
+    !body.is_empty() && !has_portal_markers(text)
+}
+
+priv fn is_url_stop_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+        || b == 34 || b == 39 || b == 60 || b == 62 || b == 92
+}
+
+priv fn trim_url_punctuation(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    while end > 0 {
+        let b = t.byte(end - 1)
+        if b == ')' || b == ';' || b == ',' || b == '.' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    t[0..end].clone()
+}
+
+pub fn resolve_reference(base: str, ref_in: str) -> str {
+    let ref_s = ref_in.trim().replace("&amp;", "&")
+    if !ref_s.is_empty() && (ref_s.byte(0) == 34 || ref_s.byte(0) == 39) {
+        ref_s = ref_s[1..ref_s.len()].clone()
+    }
+    if !ref_s.is_empty() && (ref_s.byte(ref_s.len() - 1) == 34 || ref_s.byte(ref_s.len() - 1) == 39) {
+        ref_s = ref_s[0..(ref_s.len() - 1)].clone()
+    }
+    if ref_s.is_empty() {
+        return ""
+    }
+    let resolved = std.url.resolve(base, ref_s) catch {
+        std.Malformed { .. } => return ""
+    }
+    resolved.href()
+}
+
+// Finds an Omada portal URL in a redirect body, JS snippet, or meta refresh.
+pub fn extract_portal_url(body_in: str, base: str) -> str {
+    let body = body_in
+        .replace("\\/", "/")
+        .replace("&amp;", "&")
+        .replace("\\u0026", "&")
+    let lower = to_lower_ascii(body)
+
+    // 1. Absolute http(s)://.../portal/...
+    let pos: u64 = 0
+    while pos < lower.len() {
+        let hit = lower.find_from("http", pos) catch { NotFound => break }
+        let is_http = lower[hit..lower.len()].starts_with("http://")
+            || lower[hit..lower.len()].starts_with("https://")
+        if is_http {
+            let end = hit
+            while end < body.len() && !is_url_stop_byte(body.byte(end)) {
+                end += 1
+            }
+            let cand = trim_url_punctuation(body[hit..end].clone())
+            if to_lower_ascii(cand).contains("/portal/") {
+                return cand
+            }
+            pos = end
+        } else {
+            pos = hit + 4
+        }
+    }
+
+    // 2. Meta refresh: url=...
+    let mpos: u64 = 0
+    while mpos < lower.len() {
+        let hit = lower.find_from("url=", mpos) catch { NotFound => break }
+        let start = hit + 4
+        while start < body.len() && (body.byte(start) == 32 || body.byte(start) == 34 || body.byte(start) == 39) {
+            start += 1
+        }
+        let end = start
+        while end < body.len() && !is_url_stop_byte(body.byte(end)) {
+            end += 1
+        }
+        let raw_ref = trim_url_punctuation(body[start..end].clone())
+        let resolved = resolve_reference(base, raw_ref)
+        if !resolved.is_empty() && to_lower_ascii(resolved).contains("/portal/") {
+            return resolved
+        }
+        mpos = end
+    }
+
+    // 3. Relative "/portal/..."
+    let rpos: u64 = 0
+    while rpos < lower.len() {
+        let hit = lower.find_from("/portal/", rpos) catch { NotFound => break }
+        let end = hit
+        while end < body.len() && !is_url_stop_byte(body.byte(end)) {
+            end += 1
+        }
+        let resolved = resolve_reference(base, body[hit..end].clone())
+        if !resolved.is_empty() {
+            return resolved
+        }
+        rpos = end
+    }
+
+    ""
+}
+
+pub fn append_cache_buster(raw_url: str, nonce: u64) -> str {
+    let out = raw_url.clone()
+    if out.contains("?") {
+        out.push("&_omada=")
+    } else {
+        out.push("?_omada=")
+    }
+    std.text.push_u64(mut out, nonce)
+    out
+}
+
+pub fn classify_probe_response(
+    raw_url: str,
+    status: u16,
+    location: str,
+    body: str,
+    allowed_hosts: Vec<str>,
+) -> Option<ProbeOutcome> {
+    if !location.trim().is_empty() {
+        let cand = resolve_reference(raw_url, location)
+        if !cand.is_empty() {
+            let parsed = try parse_portal_url(cand, allowed_hosts)
+            if parsed is .Ok(ctx) {
+                return .Some(.Captive {
+                    ctx: ctx,
+                    checked_url: raw_url.clone(),
+                    status: status,
+                    found_url: cand,
+                })
+            }
+        }
+    }
+    let extracted = extract_portal_url(body, raw_url)
+    if !extracted.is_empty() {
+        let parsed = try parse_portal_url(extracted, allowed_hosts)
+        if parsed is .Ok(ctx) {
+            return .Some(.Captive {
+                ctx: ctx,
+                checked_url: raw_url.clone(),
+                status: status,
+                found_url: extracted,
+            })
+        }
+    }
+    if has_portal_markers(body) {
+        return .Some(.CaptiveUnparseable {
+            checked_url: raw_url.clone(),
+            status: status,
+            detail: "captive portal page without a usable entry URL",
+        })
+    }
+    if response_is_online(raw_url, status, body) {
+        return .Some(.Online {
+            checked_url: raw_url.clone(),
+            status: status,
+        })
+    }
+    .None
+}
